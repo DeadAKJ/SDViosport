@@ -129,9 +129,10 @@ namespace SDViOSTouchControls
             try { MemoryWatchdog.Start(Monitor); }
             catch (Exception ex) { Monitor.Log($"[MEM_DEBUG] Watchdog failed to start: {ex.Message}", LogLevel.Warn); }
 
-            // 9. Core Optimizations: Relocate .disabled_* mods, buffer EngineLogger I/O, and initialize CADisplayLink frame pacing
+            // 9. Core Optimizations: Relocate .disabled_* mods, buffer EngineLogger I/O, initialize TextureVault, and initialize CADisplayLink frame pacing
             RelocateDisabledModsOnBoot();
             ConfigureBufferedEngineLogger();
+            TextureVault.Initialize(Monitor);
             UpdateDisplayLinkFrameRate(force: true);
 
             Monitor.Log("[SDViOSTouchControls] Mod initialized successfully.", LogLevel.Info);
@@ -631,6 +632,35 @@ namespace SDViOSTouchControls
                                 harmony.Patch(mTryGetTilesheet, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixTryGetTilesheetAssetName), BindingFlags.Static | BindingFlags.NonPublic)));
                                 Monitor.Log("[SDViOSTouchControls] Harmony patched ModContentManager.TryGetTilesheetAssetName -> skip eager texture load during save load.", LogLevel.Info);
                             }
+
+                            try
+                            {
+                                var mLoadImageFile = mcmType.GetMethod("LoadImageFile", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                                if (mLoadImageFile != null && mLoadImageFile.IsGenericMethodDefinition)
+                                {
+                                    var mLoadTex2D = mLoadImageFile.MakeGenericMethod(typeof(Texture2D));
+                                    harmony.Patch(mLoadTex2D, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixLoadImageFileTexture2D), BindingFlags.Static | BindingFlags.NonPublic)));
+                                    Monitor.Log("[SDViOSTouchControls] Harmony patched ModContentManager.LoadImageFile<Texture2D> -> TextureVault zero-copy mmap.", LogLevel.Info);
+                                }
+                            }
+                            catch (Exception texEx)
+                            {
+                                Monitor.Log($"[SDViOSTouchControls] Note patching ModContentManager.LoadImageFile<Texture2D>: {texEx.Message}", LogLevel.Trace);
+                            }
+
+                            try
+                            {
+                                var mLoadRawImg = mcmType.GetMethod("LoadRawImageData", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                                if (mLoadRawImg != null)
+                                {
+                                    harmony.Patch(mLoadRawImg, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixLoadRawImageData), BindingFlags.Static | BindingFlags.NonPublic)));
+                                    Monitor.Log("[SDViOSTouchControls] Harmony patched ModContentManager.LoadRawImageData -> native SKCodec / TextureVault.", LogLevel.Info);
+                                }
+                            }
+                            catch (Exception rawEx)
+                            {
+                                Monitor.Log($"[SDViOSTouchControls] Note patching ModContentManager.LoadRawImageData: {rawEx.Message}", LogLevel.Trace);
+                            }
                             break;
                         }
                     }
@@ -950,6 +980,26 @@ namespace SDViOSTouchControls
             catch (Exception ex)
             {
                 throw new Microsoft.Xna.Framework.Content.ContentLoadException("Opening stream error.", ex);
+            }
+            return true;
+        }
+
+        private static bool PrefixLoadImageFileTexture2D(IAssetName assetName, System.IO.FileInfo file, ref Texture2D? __result)
+        {
+            if (TextureVault.TryLoadTexture2D(file, assetName?.Name ?? file?.Name ?? string.Empty, out var tex) && tex != null)
+            {
+                __result = tex;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PrefixLoadRawImageData(System.IO.FileInfo file, bool forRawData, ref IRawTextureData? __result)
+        {
+            if (TextureVault.TryLoadRawImageData(file, out var raw) && raw != null)
+            {
+                __result = raw;
+                return false;
             }
             return true;
         }
