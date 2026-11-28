@@ -577,6 +577,7 @@ namespace SDViOS.Loader
 
                     string[] smapiArgs = new string[] { "--no-terminal", "--mods-path", ModsDir };
                     var smapiAsm = Assembly.LoadFrom(smapiPath);
+                    ModAssemblyCache.Initialize(smapiAsm, sdvPath, smapiPath);
                     System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
 
                     try

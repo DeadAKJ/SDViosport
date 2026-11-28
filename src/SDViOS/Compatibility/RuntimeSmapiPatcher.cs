@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 using SDViOS.Diagnostics;
 using SDViOS.Loader;
 
@@ -114,6 +115,10 @@ namespace SDViOS.Compatibility
 
                 // 6. ModContentManager & CoreAssetPropagator: Prevent eager tilesheet Texture2D loading and background map reloads
                 if (PatchModContentManagerAndCoreAssetPropagator(mod))
+                    modified = true;
+
+                // 7. AssemblyLoader cache hooks: enable persistent rewritten mod assembly caching via ModAssemblyCache
+                if (PatchAssemblyLoaderCache(mod))
                     modified = true;
 
                 if (!modified)
@@ -668,6 +673,221 @@ namespace SDViOS.Compatibility
                 EngineLogger.LogError($"[RuntimeSmapiPatcher] Failed to patch ModContentManager/CoreAssetPropagator: {ex.Message}");
             }
             return modified;
+        }
+
+        private static bool PatchAssemblyLoaderCache(ModuleDefinition mod)
+        {
+            try
+            {
+                var alType = mod.GetType("StardewModdingAPI.Framework.ModLoading.AssemblyLoader");
+                if (alType == null)
+                {
+                    EngineLogger.LogWarning("[RuntimeSmapiPatcher] AssemblyLoader type not found; skipping DLL cache patch.");
+                    return false;
+                }
+
+                if (alType.Fields.Any(f => f.Name == "SDViOS_LoadHook"))
+                {
+                    EngineLogger.Log("[RuntimeSmapiPatcher] AssemblyLoader is already patched for DLL caching.");
+                    return false;
+                }
+
+                var loadMethod = alType.Methods.FirstOrDefault(m => m.Name == "Load" && m.Parameters.Count == 3);
+                if (loadMethod == null || !loadMethod.HasBody)
+                {
+                    EngineLogger.LogWarning("[RuntimeSmapiPatcher] AssemblyLoader.Load(IModMetadata, FileInfo, bool) not found.");
+                    return false;
+                }
+
+                var parseResultVar = loadMethod.Body.Variables.FirstOrDefault(v =>
+                    v.VariableType.FullName == "StardewModdingAPI.Framework.ModLoading.AssemblyParseResult");
+                if (parseResultVar == null)
+                {
+                    EngineLogger.LogWarning("[RuntimeSmapiPatcher] AssemblyParseResult local variable not found in AssemblyLoader.Load.");
+                    return false;
+                }
+
+                // Reuse existing CoreLib-scoped TypeReferences from AssemblyLoader.Load
+                var fileInfoRef = loadMethod.Parameters[1].ParameterType; // System.IO.FileInfo
+                var assemblyRef = loadMethod.ReturnType;                 // System.Reflection.Assembly
+                var objRef = mod.TypeSystem.Object;
+                var boolRef = mod.TypeSystem.Boolean;
+                var strRef = mod.TypeSystem.String;
+                var byteArrRef = new ArrayType(mod.TypeSystem.Byte);
+
+                MethodReference? origAsmLoadBytes = null;
+                Instruction? rewrittenCallInst = null;
+                Instruction? unchangedCallInst = null;
+                foreach (var ins in loadMethod.Body.Instructions)
+                {
+                    if (ins.OpCode == OpCodes.Call && ins.Operand is MethodReference mr &&
+                        mr.DeclaringType.FullName == "System.Reflection.Assembly")
+                    {
+                        if (mr.Name == "Load" && mr.Parameters.Count == 2 &&
+                            mr.Parameters[0].ParameterType.FullName == "System.Byte[]")
+                        {
+                            origAsmLoadBytes = mr;
+                            rewrittenCallInst = ins;
+                        }
+                        else if (mr.Name == "UnsafeLoadFrom" && mr.Parameters.Count == 1)
+                        {
+                            unchangedCallInst = ins;
+                        }
+                    }
+                }
+
+                if (rewrittenCallInst == null || unchangedCallInst == null || origAsmLoadBytes == null)
+                {
+                    EngineLogger.LogWarning("[RuntimeSmapiPatcher] Expected Assembly.Load / UnsafeLoadFrom calls not found in AssemblyLoader.Load.");
+                    return false;
+                }
+
+                var origUnsafeLoadFrom = (MethodReference)unchangedCallInst.Operand;
+
+                (GenericInstanceType FuncType, MethodReference InvokeMethod) CreateFuncType(params TypeReference[] typeArgs)
+                {
+                    var openFunc = new TypeReference("System", $"Func`{typeArgs.Length}", mod, mod.TypeSystem.CoreLibrary);
+                    for (int i = 0; i < typeArgs.Length; i++)
+                        openFunc.GenericParameters.Add(new GenericParameter($"T{i}", openFunc));
+
+                    var genFunc = new GenericInstanceType(openFunc);
+                    foreach (var ta in typeArgs)
+                        genFunc.GenericArguments.Add(ta);
+
+                    var invoke = new MethodReference("Invoke", openFunc.GenericParameters[^1], genFunc) { HasThis = true };
+                    for (int i = 0; i < typeArgs.Length - 1; i++)
+                        invoke.Parameters.Add(new ParameterDefinition(openFunc.GenericParameters[i]));
+
+                    return (genFunc, invoke);
+                }
+
+                // 1. Add static delegate hook fields on AssemblyLoader
+                var (loadHookType, loadHookInvoke) = CreateFuncType(objRef, objRef, fileInfoRef, boolRef, assemblyRef);
+                var (rewrittenHookType, rewrittenHookInvoke) = CreateFuncType(byteArrRef, byteArrRef, objRef, assemblyRef);
+                var (unchangedHookType, unchangedHookInvoke) = CreateFuncType(strRef, objRef, assemblyRef);
+                var (completeHookType, completeHookInvoke) = CreateFuncType(objRef, assemblyRef, assemblyRef);
+
+                var fieldAttrs = FieldAttributes.Public | FieldAttributes.Static;
+                var fLoadHook = new FieldDefinition("SDViOS_LoadHook", fieldAttrs, loadHookType);
+                var fRewrittenHook = new FieldDefinition("SDViOS_RewrittenHook", fieldAttrs, rewrittenHookType);
+                var fUnchangedHook = new FieldDefinition("SDViOS_UnchangedHook", fieldAttrs, unchangedHookType);
+                var fCompleteHook = new FieldDefinition("SDViOS_LoadCompleteHook", fieldAttrs, completeHookType);
+
+                alType.Fields.Add(fLoadHook);
+                alType.Fields.Add(fRewrittenHook);
+                alType.Fields.Add(fUnchangedHook);
+                alType.Fields.Add(fCompleteHook);
+
+                // 2. Add static helper wrappers on AssemblyLoader so Load()'s control flow stays clean
+                var helperAttrs = MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig;
+
+                var mInvokeRewritten = new MethodDefinition("SDViOS_InvokeRewritten", helperAttrs, assemblyRef);
+                mInvokeRewritten.Parameters.Add(new ParameterDefinition("rawAsm", ParameterAttributes.None, byteArrRef));
+                mInvokeRewritten.Parameters.Add(new ParameterDefinition("rawPdb", ParameterAttributes.None, byteArrRef));
+                mInvokeRewritten.Parameters.Add(new ParameterDefinition("parseResult", ParameterAttributes.None, objRef));
+                {
+                    var ilR = mInvokeRewritten.Body.GetILProcessor();
+                    var lblFallback = ilR.Create(OpCodes.Ldarg_0);
+                    ilR.Emit(OpCodes.Ldsfld, fRewrittenHook);
+                    ilR.Emit(OpCodes.Brfalse_S, lblFallback);
+                    ilR.Emit(OpCodes.Ldsfld, fRewrittenHook);
+                    ilR.Emit(OpCodes.Ldarg_0);
+                    ilR.Emit(OpCodes.Ldarg_1);
+                    ilR.Emit(OpCodes.Ldarg_2);
+                    ilR.Emit(OpCodes.Callvirt, rewrittenHookInvoke);
+                    ilR.Emit(OpCodes.Ret);
+                    ilR.Append(lblFallback);
+                    ilR.Emit(OpCodes.Ldarg_1);
+                    ilR.Emit(OpCodes.Call, origAsmLoadBytes);
+                    ilR.Emit(OpCodes.Ret);
+                }
+                alType.Methods.Add(mInvokeRewritten);
+
+                var mInvokeUnchanged = new MethodDefinition("SDViOS_InvokeUnchanged", helperAttrs, assemblyRef);
+                mInvokeUnchanged.Parameters.Add(new ParameterDefinition("path", ParameterAttributes.None, strRef));
+                mInvokeUnchanged.Parameters.Add(new ParameterDefinition("parseResult", ParameterAttributes.None, objRef));
+                {
+                    var ilU = mInvokeUnchanged.Body.GetILProcessor();
+                    var lblFallback = ilU.Create(OpCodes.Ldarg_0);
+                    ilU.Emit(OpCodes.Ldsfld, fUnchangedHook);
+                    ilU.Emit(OpCodes.Brfalse_S, lblFallback);
+                    ilU.Emit(OpCodes.Ldsfld, fUnchangedHook);
+                    ilU.Emit(OpCodes.Ldarg_0);
+                    ilU.Emit(OpCodes.Ldarg_1);
+                    ilU.Emit(OpCodes.Callvirt, unchangedHookInvoke);
+                    ilU.Emit(OpCodes.Ret);
+                    ilU.Append(lblFallback);
+                    ilU.Emit(OpCodes.Call, origUnsafeLoadFrom);
+                    ilU.Emit(OpCodes.Ret);
+                }
+                alType.Methods.Add(mInvokeUnchanged);
+
+                var mInvokeComplete = new MethodDefinition("SDViOS_InvokeLoadComplete", helperAttrs, assemblyRef);
+                mInvokeComplete.Parameters.Add(new ParameterDefinition("mod", ParameterAttributes.None, objRef));
+                mInvokeComplete.Parameters.Add(new ParameterDefinition("result", ParameterAttributes.None, assemblyRef));
+                {
+                    var ilC = mInvokeComplete.Body.GetILProcessor();
+                    var lblFallback = ilC.Create(OpCodes.Ldarg_1);
+                    ilC.Emit(OpCodes.Ldsfld, fCompleteHook);
+                    ilC.Emit(OpCodes.Brfalse_S, lblFallback);
+                    ilC.Emit(OpCodes.Ldsfld, fCompleteHook);
+                    ilC.Emit(OpCodes.Ldarg_0);
+                    ilC.Emit(OpCodes.Ldarg_1);
+                    ilC.Emit(OpCodes.Callvirt, completeHookInvoke);
+                    ilC.Emit(OpCodes.Ret);
+                    ilC.Append(lblFallback);
+                    ilC.Emit(OpCodes.Ret);
+                }
+                alType.Methods.Add(mInvokeComplete);
+
+                // 3. Patch AssemblyLoader.Load: simplify short branches before editing IL
+                loadMethod.Body.SimplifyMacros();
+                var il = loadMethod.Body.GetILProcessor();
+                var cachedAsmVar = new VariableDefinition(assemblyRef);
+                loadMethod.Body.Variables.Add(cachedAsmVar);
+                loadMethod.Body.InitLocals = true;
+
+                // 3a. Prologue: if (SDViOS_LoadHook != null) { cachedAsm = SDViOS_LoadHook(this, mod, assemblyFile, assumeCompatible); if (cachedAsm != null) return cachedAsm; }
+                var origStart = loadMethod.Body.Instructions[0];
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fLoadHook));
+                il.InsertBefore(origStart, il.Create(OpCodes.Brfalse, origStart));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fLoadHook));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_2));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_3));
+                il.InsertBefore(origStart, il.Create(OpCodes.Callvirt, loadHookInvoke));
+                il.InsertBefore(origStart, il.Create(OpCodes.Dup));
+                il.InsertBefore(origStart, il.Create(OpCodes.Stloc, cachedAsmVar));
+                il.InsertBefore(origStart, il.Create(OpCodes.Brfalse, origStart));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ldloc, cachedAsmVar));
+                il.InsertBefore(origStart, il.Create(OpCodes.Ret));
+
+                // 3b. Redirect rewritten Assembly.Load(byte[], byte[]) -> SDViOS_InvokeRewritten(byte[], byte[], parseResult)
+                il.InsertBefore(rewrittenCallInst, il.Create(OpCodes.Ldloc, parseResultVar));
+                rewrittenCallInst.Operand = mInvokeRewritten;
+
+                // 3c. Redirect unchanged Assembly.UnsafeLoadFrom(string) -> SDViOS_InvokeUnchanged(string, parseResult)
+                il.InsertBefore(unchangedCallInst, il.Create(OpCodes.Ldloc, parseResultVar));
+                unchangedCallInst.Operand = mInvokeUnchanged;
+
+                // 3d. Wrap final return value with SDViOS_InvokeLoadComplete(mod, lastLoaded)
+                var finalRet = loadMethod.Body.Instructions.Last(i => i.OpCode == OpCodes.Ret);
+                il.InsertBefore(finalRet, il.Create(OpCodes.Stloc, cachedAsmVar));
+                il.InsertBefore(finalRet, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(finalRet, il.Create(OpCodes.Ldloc, cachedAsmVar));
+                il.InsertBefore(finalRet, il.Create(OpCodes.Call, mInvokeComplete));
+
+                loadMethod.Body.OptimizeMacros();
+
+                EngineLogger.Log("[RuntimeSmapiPatcher] Patched AssemblyLoader.Load with persistent rewritten-assembly cache hooks.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                EngineLogger.LogError($"[RuntimeSmapiPatcher] Failed to patch AssemblyLoader cache hooks: {ex.Message}");
+                return false;
+            }
         }
 
         public static void EnsureModsPatched(string modsDir)
