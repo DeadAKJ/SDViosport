@@ -1524,6 +1524,11 @@ namespace SDViOSTouchControls
                 Monitor.Log($"[MENU_DEBUG] OnMenuChanged: {oldMenu} -> {newMenu}", LogLevel.Trace);
             }
 
+            if (e.NewMenu is not TitleMenu)
+            {
+                TitlePrewarmer.Cancel();
+            }
+
             // Free the closed GameMenu (MapPage/SocialPage textures etc.) when headroom is low and heap grew
             if (e.OldMenu is GameMenu && e.NewMenu == null)
             {
@@ -1987,6 +1992,7 @@ namespace SDViOSTouchControls
                 QuickSaveManager.Instance?.OnSaveLoaded();
                 RepairStaticTextures();
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
+                TextureVault.SavePrewarmIndex();
                 Monitor.Log("[SDViOSTouchControls] Save loaded successfully. Gamepad locked ForceOff & memory compacted.", LogLevel.Info);
             }
             catch { }
@@ -2028,6 +2034,7 @@ namespace SDViOSTouchControls
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
                 MemoryWatchdog.ForceCollect("DayStarted", minIntervalMs: 1000);
                 LogBackup.BackupLogs("DayStarted");
+                TextureVault.SavePrewarmIndex();
                 Monitor.Log("[SDViOSTouchControls] Day started: Large Object Heap compacted.", LogLevel.Info);
             }
             catch { }
@@ -2158,6 +2165,7 @@ namespace SDViOSTouchControls
 
             // Process any pending midday QuickSave state sync
             QuickSaveManager.Instance?.Update();
+            TitlePrewarmer.OnUpdateTicked(Monitor);
 
             if (e.IsMultipleOf(90))
             {

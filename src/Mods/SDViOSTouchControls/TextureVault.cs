@@ -90,6 +90,10 @@ namespace SDViOSTouchControls
         private static Action<Action>? _blockOnUIThread;
         private static ConstructorInfo? _rawTextureDataCtor;
 
+        private static readonly object _prewarmIndexLock = new object();
+        private static readonly HashSet<string> _sessionStartVaultFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static string VaultDirectory => _vaultDir;
         public static int Hits { get; private set; }
         public static int Misses { get; private set; }
         public static int RawFastLoads { get; private set; }
@@ -182,6 +186,58 @@ namespace SDViOSTouchControls
             return Convert.ToHexString(hash).ToLowerInvariant()[..32];
         }
 
+        private static void RecordStartupVaultFile(string vaultPath)
+        {
+            try
+            {
+                if (Game1.gameMode != 6)
+                {
+                    string? locName = Game1.currentLocation?.Name;
+                    if (!string.Equals(locName, "FarmHouse", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(locName, "Farm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+
+                string fileName = Path.GetFileName(vaultPath);
+                if (string.IsNullOrEmpty(fileName))
+                    return;
+
+                lock (_prewarmIndexLock)
+                {
+                    if (_sessionStartVaultFiles.Count < 128)
+                    {
+                        _sessionStartVaultFiles.Add(fileName);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void SavePrewarmIndex()
+        {
+            try
+            {
+                if (!_enabled || string.IsNullOrEmpty(_vaultDir))
+                    return;
+
+                string[] snapshot;
+                lock (_prewarmIndexLock)
+                {
+                    if (_sessionStartVaultFiles.Count == 0)
+                        return;
+                    snapshot = _sessionStartVaultFiles.ToArray();
+                }
+
+                string indexPath = Path.Combine(_vaultDir, "prewarm_index.txt");
+                string tmpPath = indexPath + ".tmp";
+                File.WriteAllLines(tmpPath, snapshot);
+                File.Move(tmpPath, indexPath, overwrite: true);
+            }
+            catch { }
+        }
+
         public static bool TryLoadTexture2D(FileInfo? file, string assetName, out Texture2D? result)
         {
             result = null;
@@ -201,6 +257,7 @@ namespace SDViOSTouchControls
                 if (File.Exists(vaultPath) && TryUploadFromVaultFile(gd, vaultPath, assetName, out result))
                 {
                     Hits++;
+                    RecordStartupVaultFile(vaultPath);
                     if (Hits <= 3 || Hits % 50 == 0)
                         _monitor?.Log($"[TextureVault] HIT ({Hits} hits, {Misses} misses): {file.Name}", LogLevel.Trace);
                     return true;
@@ -271,6 +328,7 @@ namespace SDViOSTouchControls
                     if (uploaded)
                     {
                         Misses++;
+                        RecordStartupVaultFile(vaultPath);
                         return true;
                     }
                     return false;
@@ -322,6 +380,7 @@ namespace SDViOSTouchControls
                 if (File.Exists(vaultPath) && TryLoadRawFromVaultFile(vaultPath, out result))
                 {
                     RawFastLoads++;
+                    RecordStartupVaultFile(vaultPath);
                     return true;
                 }
 
@@ -348,6 +407,7 @@ namespace SDViOSTouchControls
                     if (file.Length >= MinDiskCacheFileBytes)
                     {
                         WriteVaultFileFromPointer(vaultPath, width, height, (IntPtr)dstPtr, pixelBytes);
+                        RecordStartupVaultFile(vaultPath);
                     }
                 }
 

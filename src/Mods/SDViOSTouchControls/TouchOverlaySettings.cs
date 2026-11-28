@@ -33,6 +33,7 @@ namespace SDViOSTouchControls
         public bool EnableBufferedLogging { get; set; } = true;
         public bool EnableDisabledModsRelocation { get; set; } = true;
         public bool EnableTextureVault { get; set; } = true;
+        public bool EnableTitlePrewarm { get; set; } = true;
 
         public const int HotkeySlotCount = 8;
 
@@ -190,6 +191,8 @@ namespace SDViOSTouchControls
                         EnableDisabledModsRelocation = edmr;
                     else if (key.Equals("EnableTextureVault", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool etv))
                         EnableTextureVault = etv;
+                    else if (key.Equals("EnableTitlePrewarm", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool etp))
+                        EnableTitlePrewarm = etp;
                     else if (key.Equals("TargetUIScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tuis))
                         TargetUIScale = Math.Clamp(tuis, 0.75f, 2.0f);
                     else if (key.Equals("TargetZoomLevel", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tzl))
@@ -272,6 +275,7 @@ namespace SDViOSTouchControls
                 sb.Append($"  \"EnableBufferedLogging\": {(EnableBufferedLogging ? "true" : "false")},\n");
                 sb.Append($"  \"EnableDisabledModsRelocation\": {(EnableDisabledModsRelocation ? "true" : "false")},\n");
                 sb.Append($"  \"EnableTextureVault\": {(EnableTextureVault ? "true" : "false")},\n");
+                sb.Append($"  \"EnableTitlePrewarm\": {(EnableTitlePrewarm ? "true" : "false")},\n");
                 sb.Append($"  \"TargetUIScale\": {TargetUIScale.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"TargetZoomLevel\": {TargetZoomLevel.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"MouseControlMode\": \"{MouseControlMode}\",\n");
@@ -323,6 +327,7 @@ namespace SDViOSTouchControls
             SimulateMouseOnTap = true;
             EnableDeferredMapLoading = true;
             EnableTextureVault = true;
+            EnableTitlePrewarm = true;
             TargetUIScale = 1.35f;
             TargetZoomLevel = 1.25f;
             MouseControlMode = MouseMode.PointAndClick;
