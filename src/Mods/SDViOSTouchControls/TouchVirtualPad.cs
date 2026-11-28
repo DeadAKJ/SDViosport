@@ -918,9 +918,6 @@ namespace SDViOSTouchControls
 
             foreach (var touch in touches)
             {
-                if (touch.Id == _trackpadPrimaryTouchId) trackpadPrimaryPresent = true;
-                if (touch.Id == _trackpadSecondTouchId) trackpadSecondPresent = true;
-
                 // Map raw touch coordinate to viewport coordinate
                 Point pt = MapTouchToViewport(touch.Position);
 
@@ -1009,6 +1006,11 @@ namespace SDViOSTouchControls
                     (_trackpadSecondTouchId != -1 && touch.Id == _trackpadSecondTouchId))
                 {
                     HandleTrackpadTouch(touch, gameTime);
+                    if (touch.State != TouchLocationState.Released)
+                    {
+                        if (touch.Id == _trackpadPrimaryTouchId) trackpadPrimaryPresent = true;
+                        if (touch.Id == _trackpadSecondTouchId) trackpadSecondPresent = true;
+                    }
                     continue;
                 }
 
@@ -1184,6 +1186,12 @@ namespace SDViOSTouchControls
                 if (!IsVisible)
                 {
                     HandleBackgroundTouch(touch, pt, gameTime);
+                    if (touch.State != TouchLocationState.Released)
+                    {
+                        if (touch.Id == _pointClickTouchId) pointClickTouchPresent = true;
+                        if (touch.Id == _trackpadPrimaryTouchId) trackpadPrimaryPresent = true;
+                        if (touch.Id == _trackpadSecondTouchId) trackpadSecondPresent = true;
+                    }
                     continue;
                 }
 
@@ -1300,14 +1308,14 @@ namespace SDViOSTouchControls
                     }
                 }
 
-                // Check active point & click touch
-                if (touch.Id == _pointClickTouchId)
-                {
-                    pointClickTouchPresent = true;
-                }
-
                 // Touch on background area (outside virtual pad buttons)
                 HandleBackgroundTouch(touch, pt, gameTime);
+                if (touch.State != TouchLocationState.Released)
+                {
+                    if (touch.Id == _pointClickTouchId) pointClickTouchPresent = true;
+                    if (touch.Id == _trackpadPrimaryTouchId) trackpadPrimaryPresent = true;
+                    if (touch.Id == _trackpadSecondTouchId) trackpadSecondPresent = true;
+                }
             }
 
             if (!stickTouchPresent && _stickTouchId != -1)
