@@ -70,6 +70,10 @@ namespace SDViOSTouchControls
             // 2. Neutralize legacy SDViOS.Input.TouchVirtualPad from fighting with input
             NeutralizeOldTouchVirtualPad();
 
+            // 2.5 Initialize TextureVault & BinaryMapCache before Harmony patches intercept content loads
+            TextureVault.Initialize(Monitor);
+            BinaryMapCache.Initialize(Monitor);
+
             // 3. Apply Harmony patches to route Mouse, Keyboard, and Gamepad to TouchVirtualPad & force CaseInsensitivePaths
             ApplyHarmonyPatches();
 
@@ -672,6 +676,22 @@ namespace SDViOSTouchControls
 
                 try
                 {
+                    var mLoadMap = typeof(xTile.Format.FormatManager).GetMethod("LoadMap", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
+                    if (mLoadMap != null)
+                    {
+                        harmony.Patch(mLoadMap,
+                            prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixFormatManagerLoadMap), BindingFlags.Static | BindingFlags.NonPublic)),
+                            postfix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PostfixFormatManagerLoadMap), BindingFlags.Static | BindingFlags.NonPublic)));
+                        Monitor.Log("[SDViOSTouchControls] Harmony patched FormatManager.LoadMap -> BinaryMapCache (.xmap).", LogLevel.Info);
+                    }
+                }
+                catch (Exception mapEx)
+                {
+                    Monitor.Log($"[SDViOSTouchControls] Note patching FormatManager.LoadMap: {mapEx.Message}", LogLevel.Trace);
+                }
+
+                try
+                {
                     foreach (var method in typeof(GameLocation).GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
                     {
                         if (method.Name == "loadMap")
@@ -1002,6 +1022,25 @@ namespace SDViOSTouchControls
                 return false;
             }
             return true;
+        }
+
+        private static bool PrefixFormatManagerLoadMap(string filePath, ref xTile.Map? __result, out string? __state)
+        {
+            if (BinaryMapCache.TryLoadCachedMap(filePath, out var map, out __state) && map != null)
+            {
+                __result = map;
+                __state = null;
+                return false;
+            }
+            return true;
+        }
+
+        private static void PostfixFormatManagerLoadMap(xTile.Map? __result, string? __state)
+        {
+            if (__state != null && __result != null)
+            {
+                BinaryMapCache.SaveCachedMap(__state, __result);
+            }
         }
 
         private static bool PrefixTryGetTilesheetAssetName(
