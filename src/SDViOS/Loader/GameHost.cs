@@ -327,8 +327,76 @@ namespace SDViOS.Loader
 
             SetupAssemblyResolver(BundleDir);
             NativeBridge.Initialize();
+            RegisterNativeAudioHook();
             RuntimeJitDetector.DetectAndLog();
             MetalSurfaceBridge.Initialize();
+        }
+
+        private static void RegisterNativeAudioHook()
+        {
+            if (!NativeBridge.IsAvailable) return;
+            try
+            {
+                string killSwitch = Path.Combine(DocumentsDir, "disable_native_audio.txt");
+                if (File.Exists(killSwitch)) return;
+
+                var seType = typeof(Microsoft.Xna.Framework.Audio.SoundEffect);
+                var hookField = seType.GetField("SDViOS_OggFromStreamHook", BindingFlags.Public | BindingFlags.Static);
+                if (hookField != null)
+                {
+                    Func<Stream, Microsoft.Xna.Framework.Audio.SoundEffect?> hook = DecodeOggStreamNative;
+                    hookField.SetValue(null, hook);
+                    EngineLogger.Log("[GameHost] Registered SoundEffect.SDViOS_OggFromStreamHook -> Rust symphonia.");
+                }
+            }
+            catch (Exception ex)
+            {
+                EngineLogger.LogWarning($"[GameHost] Could not register SoundEffect OGG hook: {ex.Message}");
+            }
+        }
+
+        private static Microsoft.Xna.Framework.Audio.SoundEffect? DecodeOggStreamNative(Stream? stream)
+        {
+            if (!NativeBridge.IsAvailable || stream == null || !stream.CanRead)
+                return null;
+
+            try
+            {
+                long origPos = stream.CanSeek ? stream.Position : 0;
+                byte[] header = new byte[4];
+                int n = stream.Read(header, 0, 4);
+                if (n < 4)
+                {
+                    if (stream.CanSeek) stream.Position = origPos;
+                    return null;
+                }
+
+                bool isOgg = header[0] == (byte)'O' && header[1] == (byte)'g' && header[2] == (byte)'g' && header[3] == (byte)'S';
+                if (!isOgg)
+                {
+                    if (stream.CanSeek) stream.Position = origPos;
+                    return null;
+                }
+
+                using var ms = new MemoryStream();
+                ms.Write(header, 0, 4);
+                stream.CopyTo(ms);
+                byte[] raw = ms.ToArray();
+
+                if (NativeBridge.DecodeAudioBytes(raw, out byte[]? pcm, out int sampleRate, out int channels) &&
+                    pcm != null && pcm.Length > 0)
+                {
+                    var ch = channels == 1
+                        ? Microsoft.Xna.Framework.Audio.AudioChannels.Mono
+                        : Microsoft.Xna.Framework.Audio.AudioChannels.Stereo;
+                    return new Microsoft.Xna.Framework.Audio.SoundEffect(pcm, sampleRate, ch);
+                }
+            }
+            catch (Exception ex)
+            {
+                EngineLogger.LogWarning($"[NativeAudio] OGG decode warning: {ex.Message}");
+            }
+            return null;
         }
 
         public static void EnsureDefaultModsDeployed()

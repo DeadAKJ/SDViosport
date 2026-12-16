@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 
 class Program
 {
@@ -1419,6 +1420,52 @@ class Program
             }
         }
         Console.WriteLine($"Total shader precision patches applied: {totalShaderPatches}");
+
+        // 11. Hook SoundEffect.FromStream(Stream) for native Rust symphonia OGG decoding
+        if (soundEffectType != null && !soundEffectType.Fields.Any(f => f.Name == "SDViOS_OggFromStreamHook"))
+        {
+            var fromStreamMethod = soundEffectType.Methods.FirstOrDefault(m =>
+                m.Name == "FromStream" && m.HasBody && m.Parameters.Count == 1 &&
+                m.Parameters[0].ParameterType.FullName == "System.IO.Stream");
+            if (fromStreamMethod != null)
+            {
+                var openFunc = new TypeReference("System", "Func`2", module, module.TypeSystem.CoreLibrary);
+                openFunc.GenericParameters.Add(new GenericParameter("T", openFunc));
+                openFunc.GenericParameters.Add(new GenericParameter("TResult", openFunc));
+                var genFunc = new GenericInstanceType(openFunc);
+                genFunc.GenericArguments.Add(module.ImportReference(typeof(Stream)));
+                genFunc.GenericArguments.Add(soundEffectType);
+
+                var invokeRef = new MethodReference("Invoke", openFunc.GenericParameters[1], genFunc) { HasThis = true };
+                invokeRef.Parameters.Add(new ParameterDefinition(openFunc.GenericParameters[0]));
+
+                var hookField = new FieldDefinition("SDViOS_OggFromStreamHook", FieldAttributes.Public | FieldAttributes.Static, genFunc);
+                soundEffectType.Fields.Add(hookField);
+
+                fromStreamMethod.Body.SimplifyMacros();
+                fromStreamMethod.Body.InitLocals = true;
+                var resVar = new VariableDefinition(soundEffectType);
+                fromStreamMethod.Body.Variables.Add(resVar);
+
+                var newObjInst = fromStreamMethod.Body.Instructions.FirstOrDefault(i => i.OpCode == OpCodes.Newobj && i.Operand is MethodReference mr && mr.DeclaringType.Name == "SoundEffect");
+                var insertTarget = newObjInst?.Previous ?? fromStreamMethod.Body.Instructions[0];
+                var il = fromStreamMethod.Body.GetILProcessor();
+
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Ldsfld, hookField));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Brfalse, insertTarget));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Ldsfld, hookField));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Callvirt, invokeRef));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Dup));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Stloc, resVar));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Brfalse, insertTarget));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Ldloc, resVar));
+                il.InsertBefore(insertTarget, il.Create(OpCodes.Ret));
+
+                fromStreamMethod.Body.OptimizeMacros();
+                Console.WriteLine("Patched SoundEffect.FromStream(Stream) with SDViOS_OggFromStreamHook.");
+            }
+        }
 
         assembly.Write();
         Console.WriteLine("Saved patched MonoGame.Framework.dll successfully.");

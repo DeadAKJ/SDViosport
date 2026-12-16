@@ -32,6 +32,7 @@ namespace SDViOSTouchControls
             "m_propertyCollection",
             BindingFlags.Instance | BindingFlags.NonPublic);
 
+        private static readonly object _propFallthroughSentinel = new();
         private static IMonitor? _monitor;
         private static string _cacheDir = string.Empty;
         private static bool _initialized;
@@ -69,6 +70,7 @@ namespace SDViOSTouchControls
 
                 _cacheDir = ResolveCacheDir(docs);
                 _enabled = true;
+                AttachGameLocationHooks(monitor);
                 monitor.Log($"[NativeTileStore] Initialized Rust mmap tile store (dir='{_cacheDir}').", LogLevel.Info);
             }
             catch (Exception ex)
@@ -76,6 +78,61 @@ namespace SDViOSTouchControls
                 _enabled = false;
                 monitor.Log($"[NativeTileStore] Init warning: {ex.Message}", LogLevel.Warn);
             }
+        }
+
+        private static void AttachGameLocationHooks(IMonitor monitor)
+        {
+            try
+            {
+                var glType = typeof(GameLocation);
+                var fIdx = glType.GetField("SDViOS_TileIndexHook", BindingFlags.Public | BindingFlags.Static);
+                var fProp = glType.GetField("SDViOS_TilePropHook", BindingFlags.Public | BindingFlags.Static);
+                var fFall = glType.GetField("SDViOS_TilePropFallthrough", BindingFlags.Public | BindingFlags.Static);
+
+                if (fIdx != null)
+                {
+                    Func<object, int, int, string, string, int> idxHook = HookGetTileIndexAt;
+                    fIdx.SetValue(null, idxHook);
+                }
+                if (fProp != null && fFall != null)
+                {
+                    fFall.SetValue(null, _propFallthroughSentinel);
+                    Func<object, int, int, string, string, bool, object> propHook = HookDoesTileHaveProperty;
+                    fProp.SetValue(null, propHook);
+                }
+
+                if (fIdx != null || fProp != null)
+                {
+                    monitor.Log("[NativeTileStore] Attached Cecil IL hooks on GameLocation (getTileIndexAt & doesTileHaveProperty).", LogLevel.Info);
+                }
+            }
+            catch (Exception ex)
+            {
+                monitor.Log($"[NativeTileStore] Note attaching GameLocation hooks: {ex.Message}", LogLevel.Trace);
+            }
+        }
+
+        private static int HookGetTileIndexAt(object locObj, int x, int y, string layer, string tilesheetId)
+        {
+            if (locObj is GameLocation loc &&
+                string.IsNullOrEmpty(tilesheetId) &&
+                VirtualMapPager.IsHollowed(loc) &&
+                TryGetTileIndex(loc, layer, x, y, out int idx))
+            {
+                return idx;
+            }
+            return int.MinValue;
+        }
+
+        private static object HookDoesTileHaveProperty(object locObj, int x, int y, string propertyName, string layerName, bool ignoreTileSheetProperties)
+        {
+            if (locObj is GameLocation loc &&
+                VirtualMapPager.IsHollowed(loc) &&
+                TryDoesTileHaveProperty(loc, x, y, propertyName, layerName, ignoreTileSheetProperties, out string? val))
+            {
+                return val!;
+            }
+            return _propFallthroughSentinel;
         }
 
         private static string ResolveCacheDir(string docs)

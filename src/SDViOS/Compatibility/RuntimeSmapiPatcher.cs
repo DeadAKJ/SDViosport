@@ -211,6 +211,9 @@ namespace SDViOS.Compatibility
                 if (PatchNetRectangle(mod))
                     modified = true;
 
+                if (PatchGameLocationNativeTileHooks(mod))
+                    modified = true;
+
                 if (!modified)
                 {
                     EngineLogger.Log($"[RuntimeSmapiPatcher] '{sdvDllPath}' is already patched.");
@@ -227,6 +230,141 @@ namespace SDViOS.Compatibility
             {
                 EngineLogger.LogError($"[RuntimeSmapiPatcher] Could not patch SDV assembly '{sdvDllPath}': {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
                 return sdvDllPath;
+            }
+        }
+
+        private static bool PatchGameLocationNativeTileHooks(ModuleDefinition mod)
+        {
+            try
+            {
+                var glType = mod.GetType("StardewValley.GameLocation");
+                if (glType == null) return false;
+
+                if (glType.Fields.Any(f => f.Name == "SDViOS_TileIndexHook"))
+                {
+                    EngineLogger.Log("[RuntimeSmapiPatcher] GameLocation native tile hooks already patched.");
+                    return false;
+                }
+
+                var mGetTileIdx = glType.Methods.FirstOrDefault(m =>
+                    m.Name == "getTileIndexAt" &&
+                    m.HasBody &&
+                    m.Parameters.Count == 4 &&
+                    m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                    m.Parameters[1].ParameterType.FullName == "System.Int32" &&
+                    m.Parameters[2].ParameterType.FullName == "System.String" &&
+                    m.Parameters[3].ParameterType.FullName == "System.String");
+
+                var mDoesHaveProp = glType.Methods.FirstOrDefault(m =>
+                    m.Name == "doesTileHaveProperty" &&
+                    m.HasBody &&
+                    m.Parameters.Count == 5 &&
+                    m.Parameters[0].ParameterType.FullName == "System.Int32" &&
+                    m.Parameters[1].ParameterType.FullName == "System.Int32" &&
+                    m.Parameters[2].ParameterType.FullName == "System.String" &&
+                    m.Parameters[3].ParameterType.FullName == "System.String" &&
+                    m.Parameters[4].ParameterType.FullName == "System.Boolean");
+
+                if (mGetTileIdx == null && mDoesHaveProp == null)
+                    return false;
+
+                (GenericInstanceType FuncType, MethodReference InvokeMethod) CreateFuncType(params TypeReference[] typeArgs)
+                {
+                    var openFunc = new TypeReference("System", $"Func`{typeArgs.Length}", mod, mod.TypeSystem.CoreLibrary);
+                    for (int i = 0; i < typeArgs.Length; i++)
+                        openFunc.GenericParameters.Add(new GenericParameter($"T{i}", openFunc));
+
+                    var genFunc = new GenericInstanceType(openFunc);
+                    foreach (var ta in typeArgs)
+                        genFunc.GenericArguments.Add(ta);
+
+                    var invoke = new MethodReference("Invoke", openFunc.GenericParameters[^1], genFunc) { HasThis = true };
+                    for (int i = 0; i < typeArgs.Length - 1; i++)
+                        invoke.Parameters.Add(new ParameterDefinition(openFunc.GenericParameters[i]));
+
+                    return (genFunc, invoke);
+                }
+
+                var objRef = mod.TypeSystem.Object;
+                var intRef = mod.TypeSystem.Int32;
+                var strRef = mod.TypeSystem.String;
+                var boolRef = mod.TypeSystem.Boolean;
+                var fieldAttrs = FieldAttributes.Public | FieldAttributes.Static;
+
+                var (idxHookType, idxHookInvoke) = CreateFuncType(objRef, intRef, intRef, strRef, strRef, intRef);
+                var fIdxHook = new FieldDefinition("SDViOS_TileIndexHook", fieldAttrs, idxHookType);
+                glType.Fields.Add(fIdxHook);
+
+                var (propHookType, propHookInvoke) = CreateFuncType(objRef, intRef, intRef, strRef, strRef, boolRef, objRef);
+                var fPropHook = new FieldDefinition("SDViOS_TilePropHook", fieldAttrs, propHookType);
+                var fPropFallthrough = new FieldDefinition("SDViOS_TilePropFallthrough", fieldAttrs, objRef);
+                glType.Fields.Add(fPropHook);
+                glType.Fields.Add(fPropFallthrough);
+
+                if (mGetTileIdx != null)
+                {
+                    mGetTileIdx.Body.SimplifyMacros();
+                    mGetTileIdx.Body.InitLocals = true;
+                    var resVar = new VariableDefinition(intRef);
+                    mGetTileIdx.Body.Variables.Add(resVar);
+
+                    var origStart = mGetTileIdx.Body.Instructions[0];
+                    var il = mGetTileIdx.Body.GetILProcessor();
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fIdxHook));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Brfalse, origStart));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fIdxHook));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_1));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_2));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_3));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg, mGetTileIdx.Parameters[3]));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Callvirt, idxHookInvoke));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Dup));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Stloc, resVar));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldc_I4, int.MinValue));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Beq, origStart));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldloc, resVar));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ret));
+                    mGetTileIdx.Body.OptimizeMacros();
+                }
+
+                if (mDoesHaveProp != null)
+                {
+                    mDoesHaveProp.Body.SimplifyMacros();
+                    mDoesHaveProp.Body.InitLocals = true;
+                    var resVar = new VariableDefinition(objRef);
+                    mDoesHaveProp.Body.Variables.Add(resVar);
+
+                    var origStart = mDoesHaveProp.Body.Instructions[0];
+                    var il = mDoesHaveProp.Body.GetILProcessor();
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fPropHook));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Brfalse, origStart));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fPropHook));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_1));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_2));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg_3));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg, mDoesHaveProp.Parameters[3]));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldarg, mDoesHaveProp.Parameters[4]));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Callvirt, propHookInvoke));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Dup));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Stloc, resVar));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldsfld, fPropFallthrough));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ceq));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Brtrue, origStart));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ldloc, resVar));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Castclass, strRef));
+                    il.InsertBefore(origStart, il.Create(OpCodes.Ret));
+                    mDoesHaveProp.Body.OptimizeMacros();
+                }
+
+                EngineLogger.Log("[RuntimeSmapiPatcher] Patched GameLocation.getTileIndexAt & doesTileHaveProperty with native Rust mmap tile hooks.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                EngineLogger.LogWarning($"[RuntimeSmapiPatcher] PatchGameLocationNativeTileHooks warning: {ex.Message}");
+                return false;
             }
         }
 

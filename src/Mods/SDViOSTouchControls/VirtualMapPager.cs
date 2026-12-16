@@ -134,13 +134,6 @@ namespace SDViOSTouchControls
 
             try
             {
-                if (loc.characters != null && loc.characters.Count > 0)
-                    return false;
-            }
-            catch { return false; }
-
-            try
-            {
                 var req = Game1.locationRequest;
                 if (req != null)
                 {
@@ -298,7 +291,12 @@ namespace SDViOSTouchControls
                 {
                     loc.updateSeasonalTileSheets(loc.map);
                     loc.loadLights();
-                    LazyIosDisplayDevice.Instance?.PrewarmMapTileSheets(loc.map);
+                    if (ReferenceEquals(loc, Game1.currentLocation) ||
+                        ReferenceEquals(loc, Game1.player?.currentLocation) ||
+                        ReferenceEquals(loc, Game1.locationRequest?.Location))
+                    {
+                        LazyIosDisplayDevice.Instance?.PrewarmMapTileSheets(loc.map);
+                    }
                 }
 
                 TouchLruAndMaybeTrim(loc);
@@ -351,37 +349,6 @@ namespace SDViOSTouchControls
                 if (playerLoc != null && !ReferenceEquals(playerLoc, curr) && IsHollowed(playerLoc))
                 {
                     EnsureHydrated(playerLoc, "PlayerLocation");
-                }
-
-                if (checkOccupied)
-                {
-                    List<GameLocation>? toHydrate = null;
-                    lock (_lock)
-                    {
-                        if (_hollowedLocations.Count == 0)
-                            return;
-
-                        foreach (var loc in _hollowedLocations)
-                        {
-                            try
-                            {
-                                if (loc?.characters != null && loc.characters.Count > 0)
-                                {
-                                    toHydrate ??= new List<GameLocation>(4);
-                                    toHydrate.Add(loc);
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-
-                    if (toHydrate != null)
-                    {
-                        for (int i = 0; i < toHydrate.Count; i++)
-                        {
-                            EnsureHydrated(toHydrate[i], "NpcEntered");
-                        }
-                    }
                 }
             }
             catch { }

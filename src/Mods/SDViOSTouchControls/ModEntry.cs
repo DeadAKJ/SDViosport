@@ -2481,6 +2481,7 @@ namespace SDViOSTouchControls
                 RepairStaticTextures();
                 VirtualMapPager.EnsureHydrated(Game1.currentLocation, "DayStarted");
                 VirtualMapPager.EnsureHydrated(Game1.player?.currentLocation, "DayStartedPlayer");
+                VirtualMapPager.SweepAndHollowEligibleInteriors("DayStarted");
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
                 MemoryWatchdog.ForceCollect("DayStarted", minIntervalMs: 1000);
                 LogBackup.BackupLogs("DayStarted");
@@ -2579,8 +2580,8 @@ namespace SDViOSTouchControls
                 }
                 _lastTickMenu = Game1.activeClickableMenu;
 
-                // Hydrate any hollowed interior targeted by a pending warp or occupied by NPCs before Game1.Update() runs
-                VirtualMapPager.HydratePendingWarpOrOccupiedInteriors(checkOccupied: e.IsOneSecond && Context.IsWorldReady && Game1.gameMode == 3);
+                // Hydrate any hollowed interior targeted by a pending player warp before Game1.Update() runs
+                VirtualMapPager.HydratePendingWarpOrOccupiedInteriors(checkOccupied: false);
 
                 // Process virtual pad touches, point & click, and trackpad BEFORE Game1.Update runs!
                 TouchVirtualPad.Instance.Update(Game1.currentGameTime);

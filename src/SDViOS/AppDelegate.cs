@@ -221,10 +221,10 @@ namespace SDViOS
             try
             {
                 long beforeMb = GC.GetTotalMemory(false) / (1024 * 1024);
-                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                try { System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce; } catch { }
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
                 long afterMb = GC.GetTotalMemory(false) / (1024 * 1024);
-                EngineLogger.LogWarning($"[AppDelegate] iOS ReceiveMemoryWarning! Forced LOH compacting GC: managed {beforeMb} MB -> {afterMb} MB");
+                EngineLogger.LogWarning($"[AppDelegate] iOS ReceiveMemoryWarning! Forced GC: managed {beforeMb} MB -> {afterMb} MB");
             }
             catch (Exception ex)
             {
