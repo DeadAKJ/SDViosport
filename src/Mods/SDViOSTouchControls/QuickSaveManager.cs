@@ -116,6 +116,23 @@ namespace SDViOSTouchControls
                 }
 
                 string filePath = GetStateFilePath();
+                string sdvqPath = filePath + ".sdvq";
+                if (TouchOverlaySettings.Instance.EnableNativeSaveTools &&
+                    HostNativeInterop.IsNativeAvailable &&
+                    File.Exists(sdvqPath))
+                {
+                    byte[]? decoded = HostNativeInterop.DecodeQuickSaveBinary(File.ReadAllBytes(sdvqPath));
+                    if (decoded != null)
+                    {
+                        var binData = JsonSerializer.Deserialize<QuickSaveState>(System.Text.Encoding.UTF8.GetString(decoded));
+                        if (binData != null)
+                        {
+                            _cachedState = binData;
+                            return true;
+                        }
+                    }
+                }
+
                 if (File.Exists(filePath))
                 {
                     string json = File.ReadAllText(filePath);
@@ -152,6 +169,15 @@ namespace SDViOSTouchControls
                 string json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(filePath, json);
 
+                if (TouchOverlaySettings.Instance.EnableNativeSaveTools &&
+                    HostNativeInterop.IsNativeAvailable &&
+                    !File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "disable_native_save.txt")))
+                {
+                    byte[]? bin = HostNativeInterop.EncodeQuickSaveBinary(System.Text.Encoding.UTF8.GetBytes(json));
+                    if (bin != null)
+                        File.WriteAllBytes(filePath + ".sdvq", bin);
+                }
+
                 _monitor.Log($"[QuickSave] Saved midday state successfully: {state.TimestampText} at {state.LocationName} ({state.PositionX:F0},{state.PositionY:F0})", LogLevel.Info);
             }
             catch (Exception ex)
@@ -172,6 +198,23 @@ namespace SDViOSTouchControls
                 }
 
                 string filePath = GetStateFilePath();
+                string sdvqPath = filePath + ".sdvq";
+                if (TouchOverlaySettings.Instance.EnableNativeSaveTools &&
+                    HostNativeInterop.IsNativeAvailable &&
+                    File.Exists(sdvqPath))
+                {
+                    byte[]? decoded = HostNativeInterop.DecodeQuickSaveBinary(File.ReadAllBytes(sdvqPath));
+                    if (decoded != null)
+                    {
+                        var binData = JsonSerializer.Deserialize<QuickSaveState>(System.Text.Encoding.UTF8.GetString(decoded));
+                        if (binData != null)
+                        {
+                            _cachedState = binData;
+                            return binData;
+                        }
+                    }
+                }
+
                 if (File.Exists(filePath))
                 {
                     string json = File.ReadAllText(filePath);
@@ -201,6 +244,10 @@ namespace SDViOSTouchControls
                 if (File.Exists(filePath))
                 {
                     File.Delete(filePath);
+                }
+                if (File.Exists(filePath + ".sdvq"))
+                {
+                    File.Delete(filePath + ".sdvq");
                 }
                 _monitor.Log("[QuickSave] Cleared midday save state (natural day end).", LogLevel.Info);
             }
@@ -747,6 +794,31 @@ namespace SDViOSTouchControls
         /// Stardew Valley's XML SaveSerializer only knows vanilla types and will throw XmlUnxpectedType
         /// and crash/hang SaveGame.Save() if any custom monster subclass is present in characters.
         /// </summary>
+        public static int TryNativeSanitizeXmlFile(string xmlPath, IMonitor? monitor)
+        {
+            if (!TouchOverlaySettings.Instance.EnableNativeSaveTools || !HostNativeInterop.IsNativeAvailable || !File.Exists(xmlPath))
+                return 0;
+
+            try
+            {
+                byte[] input = File.ReadAllBytes(xmlPath);
+                byte[]? sanitized = HostNativeInterop.SanitizeSaveXml(input, out uint removed);
+                if (sanitized != null && removed > 0)
+                {
+                    string tmp = xmlPath + ".sanitize.tmp";
+                    File.WriteAllBytes(tmp, sanitized);
+                    File.Move(tmp, xmlPath, overwrite: true);
+                    monitor?.Log($"[QuickSave] Rust quick-xml sanitizer stripped {removed} non-vanilla monster node(s) from '{Path.GetFileName(xmlPath)}'.", LogLevel.Info);
+                    return (int)removed;
+                }
+            }
+            catch (Exception ex)
+            {
+                monitor?.Log($"[QuickSave] Native XML sanitize fallback: {ex.Message}", LogLevel.Trace);
+            }
+            return 0;
+        }
+
         public static int SanitizeNonVanillaMonsters(IMonitor? monitor, string context)
         {
             int removedCount = 0;

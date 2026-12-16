@@ -1,0 +1,20 @@
+[package]
+name = "sdv_native"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust acceleration engine for SDVios (mmap tilemaps, Metal TextureVault v2, sdvpak archive, symphonia audio, quick-xml saves)"
+
+[lib]
+name = "sdv_native"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "wav", "pcm"] }
+quick-xml = "0.36"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

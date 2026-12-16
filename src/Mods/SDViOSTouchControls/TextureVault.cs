@@ -80,6 +80,9 @@ namespace SDViOSTouchControls
         [DllImport("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", EntryPoint = "glFinish")]
         private static extern void glFinish();
 
+        [DllImport("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", EntryPoint = "glFlush")]
+        private static extern void glFlush();
+
         private static bool _initialized;
         private static bool _enabled;
         private static string _vaultDir = string.Empty;
@@ -251,9 +254,30 @@ namespace SDViOSTouchControls
             try
             {
                 string key = ComputeVaultKey(file);
+                string vaultPathV2 = Path.Combine(_vaultDir, key + ".v2.rgba");
                 string vaultPath = Path.Combine(_vaultDir, key + ".rgba");
 
-                // 1. Vault HIT: mmap directly into glTexImage2D (0 ms PNG decode, 0 LOH allocation)
+                // 0. Vault v2 HIT (16 KB page-aligned + deferred 3-frame unmap ring -> zero glFinish stall)
+                if (HostNativeInterop.IsNativeAvailable &&
+                    File.Exists(vaultPathV2) &&
+                    HostNativeInterop.MapVaultV2(vaultPathV2, out ulong v2Handle, out int v2W, out int v2H, out IntPtr v2Ptr, out int v2Len))
+                {
+                    if (TouchOverlaySettings.Instance.EnableMetalTextureVault && HostNativeInterop.IsMetalAvailable)
+                    {
+                        HostNativeInterop.CreateMetalNoCopyTexture(v2Ptr, v2Len, v2W, v2H);
+                    }
+                    result = UploadRgbaPointerToTexture2D(gd, v2W, v2H, assetName, v2Ptr, useDeferredFlush: true);
+                    if (result != null)
+                    {
+                        HostNativeInterop.DeferUnmapVault(v2Handle);
+                        Hits++;
+                        RecordStartupVaultFile(vaultPathV2);
+                        return true;
+                    }
+                    HostNativeInterop.UnmapVaultNow(v2Handle);
+                }
+
+                // 1. Vault v1 HIT: mmap directly into glTexImage2D (0 ms PNG decode, 0 LOH allocation)
                 if (File.Exists(vaultPath) && TryUploadFromVaultFile(gd, vaultPath, assetName, out result))
                 {
                     Hits++;
@@ -278,6 +302,31 @@ namespace SDViOSTouchControls
 
                 if (file.Length >= MinDiskCacheFileBytes)
                 {
+                    if (HostNativeInterop.IsNativeAvailable)
+                    {
+                        IntPtr buf = Marshal.AllocHGlobal((int)pixelBytes);
+                        try
+                        {
+                            var decodeRes = codec.GetPixels(targetInfo, buf);
+                            if (decodeRes != SKCodecResult.Success && decodeRes != SKCodecResult.IncompleteInput)
+                                return false;
+
+                            HostNativeInterop.WriteVaultV2(vaultPathV2, width, height, buf, (int)pixelBytes);
+                            result = UploadRgbaPointerToTexture2D(gd, width, height, assetName, buf, useDeferredFlush: false);
+                            if (result != null)
+                            {
+                                Misses++;
+                                RecordStartupVaultFile(vaultPathV2);
+                                return true;
+                            }
+                            return false;
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(buf);
+                        }
+                    }
+
                     long totalBytes = HeaderSize + pixelBytes;
                     string tmpPath = $"{vaultPath}.{Environment.CurrentManagedThreadId}.tmp";
                     int fd = -1;
@@ -575,7 +624,7 @@ namespace SDViOSTouchControls
             }
         }
 
-        private static Texture2D? UploadRgbaPointerToTexture2D(GraphicsDevice gd, int width, int height, string assetName, IntPtr pixelsPtr)
+        private static Texture2D? UploadRgbaPointerToTexture2D(GraphicsDevice gd, int width, int height, string assetName, IntPtr pixelsPtr, bool useDeferredFlush = false)
         {
             var tex = new Texture2D(gd, width, height) { Name = assetName };
             _blockOnUIThread!(() =>
@@ -588,7 +637,10 @@ namespace SDViOSTouchControls
 
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixelsPtr);
-                glFinish();
+                if (useDeferredFlush)
+                    glFlush();
+                else
+                    glFinish();
 
                 if (texId != prevTex)
                     glBindTexture(GL_TEXTURE_2D, prevTex);

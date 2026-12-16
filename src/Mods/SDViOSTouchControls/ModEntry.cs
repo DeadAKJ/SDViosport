@@ -70,9 +70,13 @@ namespace SDViOSTouchControls
             // 2. Neutralize legacy SDViOS.Input.TouchVirtualPad from fighting with input
             NeutralizeOldTouchVirtualPad();
 
-            // 2.5 Initialize TextureVault & BinaryMapCache before Harmony patches intercept content loads
+            // 2.5 Initialize NativeBridge, TextureVault, BinaryMapCache, VirtualModPak, NativeTileStore, NativeAudioBridge
+            HostNativeInterop.Initialize();
             TextureVault.Initialize(Monitor);
             BinaryMapCache.Initialize(Monitor);
+            VirtualModPak.Initialize(Monitor);
+            NativeTileStore.Initialize(Monitor);
+            NativeAudioBridge.Initialize(Monitor);
 
             // 3. Apply Harmony patches to route Mouse, Keyboard, and Gamepad to TouchVirtualPad & force CaseInsensitivePaths
             ApplyHarmonyPatches();
@@ -116,9 +120,35 @@ namespace SDViOSTouchControls
             // 7. Initialize QuickSave (midday save state manager)
             QuickSaveManager.Initialize(helper, Monitor);
 
-            // Register Console Commands for QuickSave / QuickLoad
+            // Register Console Commands for QuickSave / QuickLoad & Native Diagnostics
             helper.ConsoleCommands.Add("quick_save", "Quick save the game mid-day from anywhere.", (cmd, args) => QuickSaveManager.Instance?.QuickSave());
             helper.ConsoleCommands.Add("quick_load", "Quick load the midday save state for this farm.", (cmd, args) => QuickSaveManager.Instance?.QuickLoad());
+            helper.ConsoleCommands.Add("native_stats", "Print Rust/Metal/AOT subsystem status and live metrics.", (cmd, args) =>
+            {
+                var mapStats = HostNativeInterop.GetMapStats();
+                var audioStats = HostNativeInterop.GetAudioCacheStats();
+                Monitor.Log(
+                    $"[NativeStats] Native={HostNativeInterop.IsNativeAvailable}, JIT={HostNativeInterop.IsJitEnabled}, AOT={HostNativeInterop.IsAotBundled}, Metal={HostNativeInterop.IsMetalAvailable} | " +
+                    $"Maps={mapStats.maps} ({mapStats.mmapBytes / (1024.0 * 1024.0):F1} MB mmap, CoW={mapStats.cowEntries}, queries={NativeTileStore.NativeQueryHits}) | " +
+                    $"TexVault=({TextureVault.Hits} hits/{TextureVault.Misses} misses) | " +
+                    $"ModPak=({VirtualModPak.EntryCount} entries, {VirtualModPak.PakHits} hits, {VirtualModPak.LooseOverrides} loose) | " +
+                    $"Audio=(OGG={NativeAudioBridge.DecodedOggCount}, LRU={audioStats.entries} entries/{audioStats.bytes / 1024} KB)",
+                    LogLevel.Info);
+            });
+            helper.ConsoleCommands.Add("pack_mods", "Pack enabled mod assets into Documents/Mods/mods.sdvpak via Rust.", (cmd, args) =>
+            {
+                if (VirtualModPak.BuildPakNow(out uint count, out ulong bytes))
+                    Monitor.Log($"[VirtualModPak] Built mods.sdvpak: {count} assets ({bytes / (1024.0 * 1024.0):F2} MB).", LogLevel.Info);
+                else
+                    Monitor.Log("[VirtualModPak] Failed to build mods.sdvpak (native library inactive or Mods/ missing).", LogLevel.Warn);
+            });
+            helper.ConsoleCommands.Add("clear_native_caches", "Clear NativeTileStore mmap handles, Rust audio LRU, and BinaryMapCache intern pool.", (cmd, args) =>
+            {
+                NativeTileStore.ClearAll();
+                HostNativeInterop.ClearAudioCache();
+                BinaryMapCache.ClearInternPool();
+                Monitor.Log("[NativeStats] Cleared native tile handles, audio LRU, and map intern pool.", LogLevel.Info);
+            });
 
             // 7.5 Deferred Map Loader & Virtual Map Pager
             DeferredMapLoader.Initialize(Monitor);
@@ -930,6 +960,35 @@ namespace SDViOSTouchControls
                 Monitor.Log($"[SDViOSTouchControls] Error patching didPlayerJustRightClick: {ex.Message}", LogLevel.Error);
             }
 
+            // 8.5 Native OGG Audio Decoder & Hollowed-Location Rust Tile Query Hooks
+            try
+            {
+                var mFromStream = typeof(SoundEffect).GetMethod("FromStream", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(System.IO.Stream) }, null);
+                if (mFromStream != null)
+                {
+                    harmony.Patch(mFromStream, prefix: new HarmonyMethod(typeof(NativeAudioBridge).GetMethod(nameof(NativeAudioBridge.PrefixSoundEffectFromStream), BindingFlags.Public | BindingFlags.Static)));
+                    Monitor.Log("[SDViOSTouchControls] Harmony patched SoundEffect.FromStream -> Rust symphonia OGG decoder.", LogLevel.Info);
+                }
+
+                var mGetTileIdx = typeof(GameLocation).GetMethod("getTileIndexAt", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int), typeof(string), typeof(string) }, null);
+                if (mGetTileIdx != null)
+                {
+                    harmony.Patch(mGetTileIdx, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixLocationGetTileIndexAt), BindingFlags.Static | BindingFlags.NonPublic)));
+                    Monitor.Log("[SDViOSTouchControls] Harmony patched GameLocation.getTileIndexAt -> Rust mmap hollowed fast-path.", LogLevel.Info);
+                }
+
+                var mDoesHaveProp = typeof(GameLocation).GetMethod("doesTileHaveProperty", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int), typeof(string), typeof(string), typeof(bool) }, null);
+                if (mDoesHaveProp != null)
+                {
+                    harmony.Patch(mDoesHaveProp, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(PrefixLocationDoesTileHaveProperty), BindingFlags.Static | BindingFlags.NonPublic)));
+                    Monitor.Log("[SDViOSTouchControls] Harmony patched GameLocation.doesTileHaveProperty -> Rust mmap hollowed fast-path.", LogLevel.Info);
+                }
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"[SDViOSTouchControls] Note patching native audio/tile hooks: {ex.Message}", LogLevel.Trace);
+            }
+
             // 8. Fishing Reeling Sound Cleanup Patch
             try
             {
@@ -986,6 +1045,11 @@ namespace SDViOSTouchControls
                         if (System.IO.File.Exists(withXnb))
                             normalized = withXnb;
                     }
+                    if (VirtualModPak.TryOpenStream(normalized, out var pakStream) && pakStream != null)
+                    {
+                        __result = pakStream;
+                        return false;
+                    }
                     __result = System.IO.File.OpenRead(normalized);
                     return false;
                 }
@@ -1010,6 +1074,11 @@ namespace SDViOSTouchControls
                         string withXnb = fullPath + ".xnb";
                         if (System.IO.File.Exists(withXnb))
                             fullPath = withXnb;
+                    }
+                    if (VirtualModPak.TryOpenStream(fullPath, out var pakStream) && pakStream != null)
+                    {
+                        __result = pakStream;
+                        return false;
                     }
                     if (System.IO.File.Exists(fullPath))
                     {
@@ -1040,6 +1109,29 @@ namespace SDViOSTouchControls
             if (TextureVault.TryLoadRawImageData(file, out var raw) && raw != null)
             {
                 __result = raw;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PrefixLocationGetTileIndexAt(GameLocation __instance, int x, int y, string layer, string tilesheetId, ref int __result)
+        {
+            if (string.IsNullOrEmpty(tilesheetId) &&
+                VirtualMapPager.IsHollowed(__instance) &&
+                NativeTileStore.TryGetTileIndex(__instance, layer, x, y, out int idx))
+            {
+                __result = idx;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool PrefixLocationDoesTileHaveProperty(GameLocation __instance, int xTile, int yTile, string propertyName, string layerName, bool ignoreTileSheetProperties, ref string? __result)
+        {
+            if (VirtualMapPager.IsHollowed(__instance) &&
+                NativeTileStore.TryDoesTileHaveProperty(__instance, xTile, yTile, propertyName, layerName, ignoreTileSheetProperties, out string? val))
+            {
+                __result = val;
                 return false;
             }
             return true;
@@ -2330,6 +2422,7 @@ namespace SDViOSTouchControls
                 MemoryWatchdog.ForceCollect("SaveLoaded", minIntervalMs: 250);
                 LogBackup.BackupLogs("SaveLoaded");
                 QuickSaveManager.Instance?.OnSaveLoaded();
+                NativeAudioBridge.TrimWaveBankCache();
                 RepairStaticTextures();
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
                 TextureVault.SavePrewarmIndex();
@@ -2343,6 +2436,7 @@ namespace SDViOSTouchControls
             try
             {
                 VirtualMapPager.EnsureHydrated(e.NewLocation, "PlayerWarped");
+                NativeAudioBridge.TrimWaveBankCache();
             }
             catch { }
         }
@@ -2398,6 +2492,7 @@ namespace SDViOSTouchControls
 
         private bool _legacyNeutralized = false;
         private bool _drawnThisFrame = false;
+        private bool _weaverBootMarkedHealthy = false;
         private RenderTarget2D? _trackedScreen;
         private RenderTarget2D? _trackedUiScreen;
 
@@ -2525,6 +2620,11 @@ namespace SDViOSTouchControls
             // Process any pending midday QuickSave state sync
             QuickSaveManager.Instance?.Update();
             TitlePrewarmer.OnUpdateTicked(Monitor);
+            if (!_weaverBootMarkedHealthy && Game1.gameMode == 0 && Game1.activeClickableMenu is TitleMenu)
+            {
+                _weaverBootMarkedHealthy = true;
+                HostNativeInterop.MarkWeaverBootHealthy();
+            }
 
             if (e.IsMultipleOf(90))
             {

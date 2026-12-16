@@ -25,6 +25,8 @@ namespace SDViOSTouchControls
         private readonly HashSet<TileSheet> _failedTileSheets = new();
         private static System.Reflection.FieldInfo? _loadedAssetsField;
         private static System.Reflection.FieldInfo? _disposableAssetsField;
+        private static readonly System.Reflection.FieldInfo? _componentPropField =
+            typeof(xTile.ObjectModel.Component).GetField("m_propertyCollection", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
 
         public LazyIosDisplayDevice(ContentManager contentManager, GraphicsDevice graphicsDevice)
             : base(contentManager, graphicsDevice)
@@ -298,7 +300,10 @@ namespace SDViOSTouchControls
 
         private static SpriteEffects GetSpriteEffects(Tile tile)
         {
-            if (!tile.Properties.TryGetValue("@Flip", out var value) || !int.TryParse(value, out int result))
+            var props = _componentPropField != null
+                ? _componentPropField.GetValue(tile) as xTile.ObjectModel.IPropertyCollection
+                : tile.Properties;
+            if (props == null || props.Count == 0 || !props.TryGetValue("@Flip", out var value) || !int.TryParse(value, out int result))
             {
                 return SpriteEffects.None;
             }
@@ -307,7 +312,10 @@ namespace SDViOSTouchControls
 
         private static float GetRotation(Tile tile)
         {
-            if (!tile.Properties.TryGetValue("@Rotation", out var value) || !int.TryParse(value, out int result))
+            var props = _componentPropField != null
+                ? _componentPropField.GetValue(tile) as xTile.ObjectModel.IPropertyCollection
+                : tile.Properties;
+            if (props == null || props.Count == 0 || !props.TryGetValue("@Rotation", out var value) || !int.TryParse(value, out int result))
             {
                 return 0f;
             }

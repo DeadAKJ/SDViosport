@@ -1,0 +1,91 @@
+name: Build Stardew Valley iOS LLVM-AOT IPA (Private)
+
+on:
+  workflow_dispatch:
+    inputs:
+      aot_bundle_url:
+        description: 'Optional private HTTPS URL to aot_core_bundle.zip (user-supplied DLLs)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build-aot:
+    runs-on: macos-15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install .NET iOS Workload
+        run: |
+          dotnet workload install ios --skip-manifest-update
+
+      - name: Build Rust sdv_native Static Library (aarch64-apple-ios)
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo test --manifest-path src/Native/sdv_native/Cargo.toml
+          cargo build --release --manifest-path src/Native/sdv_native/Cargo.toml --target aarch64-apple-ios
+          mkdir -p src/SDViOS/Native
+          cp src/Native/sdv_native/target/aarch64-apple-ios/release/libsdv_native.a src/SDViOS/Native/libsdv_native.a
+
+      - name: Fetch User-Supplied AOT Core Bundle
+        run: |
+          mkdir -p ./aot_core_bundle
+          if [ -n "${{ inputs.aot_bundle_url }}" ]; then
+            curl -fsSL "${{ inputs.aot_bundle_url }}" -o aot_core_bundle.zip
+            unzip -q -o aot_core_bundle.zip -d ./aot_core_bundle
+            rm -f aot_core_bundle.zip
+          else
+            echo "No aot_bundle_url supplied; building hybrid AOT host without bundled game DLLs."
+          fi
+
+      - name: Patch MonoGame Framework
+        run: |
+          dotnet run --project tools/PatchMonoGame
+
+      - name: Restore NuGet Packages
+        run: |
+          dotnet restore src/SDViOS/SDViOS.csproj -p:CheckEolWorkloads=false -p:CheckEolTargetFramework=false
+
+      - name: Build and Publish LLVM-AOT iOS App
+        run: |
+          dotnet publish src/SDViOS/SDViOS.csproj \
+            -f net8.0-ios17.0 \
+            -c Release \
+            -p:Platform=iPhone \
+            -p:RuntimeIdentifier=ios-arm64 \
+            -p:ArchiveOnBuild=false \
+            -p:EnableCodeSigning=false \
+            -p:CodesignKey="" \
+            -p:CodesignProvision="" \
+            -p:EnableLlvmAot=true \
+            -p:AotCoreAssembliesDir="${{ github.workspace }}/aot_core_bundle" \
+            -p:CheckEolWorkloads=false \
+            -p:CheckEolTargetFramework=false \
+            -o ./publish
+
+      - name: Package AOT IPA
+        run: |
+          if [ -f "./publish/SDViOS.ipa" ]; then
+            cp ./publish/SDViOS.ipa ./StardewValley-iOS-AOT.ipa
+          else
+            APP_PATH=$(find . -name "*.app" -type d | head -n 1)
+            mkdir -p ipa_staging/Payload
+            cp -R "$APP_PATH" ipa_staging/Payload/
+            cd ipa_staging
+            zip -r -q ../StardewValley-iOS-AOT.ipa Payload
+            cd ..
+          fi
+          ls -lh StardewValley-iOS-AOT.ipa
+
+      - name: Upload AOT IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StardewValley-iOS-AOT
+          path: StardewValley-iOS-AOT.ipa
+          retention-days: 7

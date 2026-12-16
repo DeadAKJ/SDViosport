@@ -1723,3 +1723,20 @@ class IOSModBackend:
             })
 
         return results
+
+
+def pack_mods_to_sdvpak(mods_dir: str, output_path: Optional[str] = None) -> tuple[bool, str]:
+    """Pack enabled mod assets under `mods_dir` into a 16 KB-aligned `mods.sdvpak` archive."""
+    try:
+        tools_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import pack_mods
+        from pathlib import Path
+
+        mods_p = Path(mods_dir)
+        out_p = Path(output_path) if output_path else (mods_p / "mods.sdvpak")
+        count, size = pack_mods.build_sdvpak(mods_p, out_p)
+        return True, f"Packed {count} mod asset(s) into {out_p} ({size / (1024 * 1024):.2f} MB)."
+    except Exception as e:
+        return False, f"Failed to pack mods.sdvpak: {e}"

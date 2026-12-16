@@ -38,6 +38,12 @@ namespace SDViOSTouchControls
         public bool EnableMapCacheEviction { get; set; } = true;
         public bool EnableMapStringInterning { get; set; } = true;
         public bool EnableVirtualMapPaging { get; set; } = true;
+        public bool EnableNativeTileStore { get; set; } = true;
+        public bool EnableMetalTextureVault { get; set; } = true;
+        public bool EnableVirtualModPak { get; set; } = true;
+        public bool EnableNativeAudio { get; set; } = true;
+        public bool EnableNativeSaveTools { get; set; } = true;
+        public bool EnableStaticHarmonyWeaver { get; set; } = false;
 
         public const int HotkeySlotCount = 8;
 
@@ -205,6 +211,18 @@ namespace SDViOSTouchControls
                         EnableMapStringInterning = emsi;
                     else if (key.Equals("EnableVirtualMapPaging", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool evmp))
                         EnableVirtualMapPaging = evmp;
+                    else if (key.Equals("EnableNativeTileStore", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool ents))
+                        EnableNativeTileStore = ents;
+                    else if (key.Equals("EnableMetalTextureVault", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool emtv))
+                        EnableMetalTextureVault = emtv;
+                    else if (key.Equals("EnableVirtualModPak", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool evmpak))
+                        EnableVirtualModPak = evmpak;
+                    else if (key.Equals("EnableNativeAudio", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool ena))
+                        EnableNativeAudio = ena;
+                    else if (key.Equals("EnableNativeSaveTools", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool enst))
+                        EnableNativeSaveTools = enst;
+                    else if (key.Equals("EnableStaticHarmonyWeaver", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool eshw))
+                        EnableStaticHarmonyWeaver = eshw;
                     else if (key.Equals("TargetUIScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tuis))
                         TargetUIScale = Math.Clamp(tuis, 0.75f, 2.0f);
                     else if (key.Equals("TargetZoomLevel", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tzl))
@@ -292,6 +310,12 @@ namespace SDViOSTouchControls
                 sb.Append($"  \"EnableMapCacheEviction\": {(EnableMapCacheEviction ? "true" : "false")},\n");
                 sb.Append($"  \"EnableMapStringInterning\": {(EnableMapStringInterning ? "true" : "false")},\n");
                 sb.Append($"  \"EnableVirtualMapPaging\": {(EnableVirtualMapPaging ? "true" : "false")},\n");
+                sb.Append($"  \"EnableNativeTileStore\": {(EnableNativeTileStore ? "true" : "false")},\n");
+                sb.Append($"  \"EnableMetalTextureVault\": {(EnableMetalTextureVault ? "true" : "false")},\n");
+                sb.Append($"  \"EnableVirtualModPak\": {(EnableVirtualModPak ? "true" : "false")},\n");
+                sb.Append($"  \"EnableNativeAudio\": {(EnableNativeAudio ? "true" : "false")},\n");
+                sb.Append($"  \"EnableNativeSaveTools\": {(EnableNativeSaveTools ? "true" : "false")},\n");
+                sb.Append($"  \"EnableStaticHarmonyWeaver\": {(EnableStaticHarmonyWeaver ? "true" : "false")},\n");
                 sb.Append($"  \"TargetUIScale\": {TargetUIScale.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"TargetZoomLevel\": {TargetZoomLevel.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"MouseControlMode\": \"{MouseControlMode}\",\n");
@@ -348,6 +372,12 @@ namespace SDViOSTouchControls
             EnableMapCacheEviction = true;
             EnableMapStringInterning = true;
             EnableVirtualMapPaging = true;
+            EnableNativeTileStore = true;
+            EnableMetalTextureVault = true;
+            EnableVirtualModPak = true;
+            EnableNativeAudio = true;
+            EnableNativeSaveTools = true;
+            EnableStaticHarmonyWeaver = false;
             TargetUIScale = 1.35f;
             TargetZoomLevel = 1.25f;
             MouseControlMode = MouseMode.PointAndClick;

@@ -2,7 +2,7 @@ name: Build Stardew Valley iOS IPA
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'perf/**' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -30,6 +30,14 @@ jobs:
       - name: Install .NET iOS Workload
         run: |
           dotnet workload install ios --skip-manifest-update
+
+      - name: Build Rust sdv_native Static Library (aarch64-apple-ios)
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo test --manifest-path src/Native/sdv_native/Cargo.toml
+          cargo build --release --manifest-path src/Native/sdv_native/Cargo.toml --target aarch64-apple-ios
+          mkdir -p src/SDViOS/Native
+          cp src/Native/sdv_native/target/aarch64-apple-ios/release/libsdv_native.a src/SDViOS/Native/libsdv_native.a
 
       - name: Patch MonoGame Framework
         run: |

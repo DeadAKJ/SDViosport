@@ -89,6 +89,8 @@ namespace SDViOSTouchControls
                 _totalHollowed = 0;
                 _totalHydrated = 0;
                 _totalTilesCleared = 0;
+                NativeTileStore.ClearAll();
+                _totalTilesCleared = 0;
             }
         }
 
@@ -170,6 +172,9 @@ namespace SDViOSTouchControls
                 var map = loc.map;
                 if (map?.Layers == null)
                     return false;
+
+                // Index into Rust mmap packed tile store before clearing managed Tile[,] grids
+                NativeTileStore.RegisterLocationMap(loc, map);
 
                 long clearedHere = 0;
                 for (int l = 0; l < map.Layers.Count; l++)
@@ -288,6 +293,7 @@ namespace SDViOSTouchControls
                 }
 
                 loc.reloadMap();
+                NativeTileStore.InvalidateLocation(loc);
                 if (loc.map != null)
                 {
                     loc.updateSeasonalTileSheets(loc.map);

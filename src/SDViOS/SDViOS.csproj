@@ -17,9 +17,14 @@
 
     <!-- Mono Interpreter enabled for dynamic assembly execution (SMAPI & mods) -->
     <UseInterpreter>true</UseInterpreter>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <MtouchLink>None</MtouchLink>
     <PublishTrimmed>true</PublishTrimmed>
     <MtouchExtraArgs>$(MtouchExtraArgs) --setenv=MONO_GC_PARAMS=nursery-size=16m</MtouchExtraArgs>
+
+    <!-- Opt-in LLVM Full-AOT Core Build (private/user-supplied core DLLs only) -->
+    <EnableLlvmAot Condition="'$(EnableLlvmAot)' == ''">false</EnableLlvmAot>
+    <MtouchUseLlvm Condition="'$(EnableLlvmAot)' == 'true'">true</MtouchUseLlvm>
 
     <ApplicationTitle>Stardew Valley</ApplicationTitle>
     <ApplicationId>com.deadakj.sdvios</ApplicationId>
@@ -53,5 +58,19 @@
 
   <ItemGroup>
     <BundleResource Include="Resources/AppIcons/*.png" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('Native/libsdv_native.a')">
+    <NativeReference Include="Native/libsdv_native.a">
+      <Kind>Static</Kind>
+      <ForceLoad>True</ForceLoad>
+      <SmartLink>False</SmartLink>
+      <Frameworks>Metal MetalKit CoreVideo IOSurface AVFoundation AudioToolbox CoreAudio Foundation</Frameworks>
+    </NativeReference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(EnableLlvmAot)' == 'true' and '$(AotCoreAssembliesDir)' != '' and Exists('$(AotCoreAssembliesDir)')">
+    <BundleResource Include="$(AotCoreAssembliesDir)/*.dll" Link="%(Filename)%(Extension)" />
+    <BundleResource Include="$(AotCoreAssembliesDir)/smapi-internal/*.dll" Condition="Exists('$(AotCoreAssembliesDir)/smapi-internal')" Link="smapi-internal/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

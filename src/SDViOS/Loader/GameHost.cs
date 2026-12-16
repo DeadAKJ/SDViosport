@@ -6,6 +6,7 @@ using Foundation;
 using Microsoft.Xna.Framework;
 using UIKit;
 using SDViOS.Diagnostics;
+using SDViOS.Graphics;
 using SDViOS.Input;
 using SDViOS.Compatibility;
 using MonoMod.RuntimeDetour;
@@ -325,6 +326,9 @@ namespace SDViOS.Loader
             }
 
             SetupAssemblyResolver(BundleDir);
+            NativeBridge.Initialize();
+            RuntimeJitDetector.DetectAndLog();
+            MetalSurfaceBridge.Initialize();
         }
 
         public static void EnsureDefaultModsDeployed()
@@ -567,6 +571,7 @@ namespace SDViOS.Loader
 
                     // Auto-patch SMAPI and Stardew Valley dlls if in writable location to prevent premature disposal / kill
                     sdvPath = RuntimeSmapiPatcher.EnsureGameRunnerPatched(sdvPath);
+                    sdvPath = StaticHarmonyWeaver.TryWeaveOrUseCached(sdvPath, ModsDir);
                     smapiPath = RuntimeSmapiPatcher.EnsureSmapiPatched(smapiPath);
                     RuntimeSmapiPatcher.EnsureModsPatched(ModsDir);
 
@@ -2056,6 +2061,7 @@ namespace SDViOS.Loader
                 }
 
                 _directTickCount++;
+                NativeBridge.TickVaultFrame();
                 if (_directTickCount <= 10)
                 {
                     int finalTicks = GetGame1Ticks();
@@ -2067,6 +2073,7 @@ namespace SDViOS.Loader
                 if (_directTickCount < 15)
                 {
                     _directTickCount++;
+                NativeBridge.TickVaultFrame();
                     EngineLogger.LogError($"[GameHost] Direct tick pipeline error: {ex}");
                 }
             }
