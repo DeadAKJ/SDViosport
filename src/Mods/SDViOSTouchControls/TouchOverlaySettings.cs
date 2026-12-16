@@ -35,6 +35,9 @@ namespace SDViOSTouchControls
         public bool EnableTextureVault { get; set; } = true;
         public bool EnableTitlePrewarm { get; set; } = true;
         public bool EnableBinaryMapCache { get; set; } = true;
+        public bool EnableMapCacheEviction { get; set; } = true;
+        public bool EnableMapStringInterning { get; set; } = true;
+        public bool EnableVirtualMapPaging { get; set; } = true;
 
         public const int HotkeySlotCount = 8;
 
@@ -196,6 +199,12 @@ namespace SDViOSTouchControls
                         EnableTitlePrewarm = etp;
                     else if (key.Equals("EnableBinaryMapCache", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool ebmc))
                         EnableBinaryMapCache = ebmc;
+                    else if (key.Equals("EnableMapCacheEviction", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool emce))
+                        EnableMapCacheEviction = emce;
+                    else if (key.Equals("EnableMapStringInterning", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool emsi))
+                        EnableMapStringInterning = emsi;
+                    else if (key.Equals("EnableVirtualMapPaging", StringComparison.OrdinalIgnoreCase) && bool.TryParse(val, out bool evmp))
+                        EnableVirtualMapPaging = evmp;
                     else if (key.Equals("TargetUIScale", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tuis))
                         TargetUIScale = Math.Clamp(tuis, 0.75f, 2.0f);
                     else if (key.Equals("TargetZoomLevel", StringComparison.OrdinalIgnoreCase) && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float tzl))
@@ -280,6 +289,9 @@ namespace SDViOSTouchControls
                 sb.Append($"  \"EnableTextureVault\": {(EnableTextureVault ? "true" : "false")},\n");
                 sb.Append($"  \"EnableTitlePrewarm\": {(EnableTitlePrewarm ? "true" : "false")},\n");
                 sb.Append($"  \"EnableBinaryMapCache\": {(EnableBinaryMapCache ? "true" : "false")},\n");
+                sb.Append($"  \"EnableMapCacheEviction\": {(EnableMapCacheEviction ? "true" : "false")},\n");
+                sb.Append($"  \"EnableMapStringInterning\": {(EnableMapStringInterning ? "true" : "false")},\n");
+                sb.Append($"  \"EnableVirtualMapPaging\": {(EnableVirtualMapPaging ? "true" : "false")},\n");
                 sb.Append($"  \"TargetUIScale\": {TargetUIScale.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"TargetZoomLevel\": {TargetZoomLevel.ToString("0.00", CultureInfo.InvariantCulture)},\n");
                 sb.Append($"  \"MouseControlMode\": \"{MouseControlMode}\",\n");
@@ -333,6 +345,9 @@ namespace SDViOSTouchControls
             EnableTextureVault = true;
             EnableTitlePrewarm = true;
             EnableBinaryMapCache = true;
+            EnableMapCacheEviction = true;
+            EnableMapStringInterning = true;
+            EnableVirtualMapPaging = true;
             TargetUIScale = 1.35f;
             TargetZoomLevel = 1.25f;
             MouseControlMode = MouseMode.PointAndClick;

@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using StardewModdingAPI;
 using xTile;
@@ -39,8 +42,154 @@ namespace SDViOSTouchControls
         private static string _cacheDir = string.Empty;
         private static IMonitor? _monitor;
 
+        private const int MaxInternEntries = 16384;
+        private static readonly ConcurrentDictionary<string, string> _stringPool = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, PropertyValue> _stringPropPool = new(StringComparer.Ordinal);
+        private static readonly PropertyValue BoolTrueProp = new(true);
+        private static readonly PropertyValue BoolFalseProp = new(false);
+        private static readonly FieldInfo? _componentPropField = typeof(Component).GetField(
+            "m_propertyCollection",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        private static int _internedMapsCount;
+        private static long _internedEntriesCount;
+
         public static int Hits { get; private set; }
         public static int Misses { get; private set; }
+
+        private static string InternString(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+                return string.Empty;
+            if (!TouchOverlaySettings.Instance.EnableMapStringInterning || s.Length > 128)
+                return s;
+            if (_stringPool.TryGetValue(s, out string? existing))
+                return existing;
+            if (_stringPool.Count < MaxInternEntries)
+                return _stringPool.GetOrAdd(s, s);
+            return s;
+        }
+
+        private static PropertyValue InternStringProperty(string s)
+        {
+            string interned = InternString(s);
+            if (!TouchOverlaySettings.Instance.EnableMapStringInterning || interned.Length > 64)
+                return new PropertyValue(interned);
+            if (_stringPropPool.TryGetValue(interned, out PropertyValue? existing))
+                return existing;
+            if (_stringPropPool.Count < MaxInternEntries)
+                return _stringPropPool.GetOrAdd(interned, static k => new PropertyValue(k));
+            return new PropertyValue(interned);
+        }
+
+        public static void ClearInternPool()
+        {
+            _stringPool.Clear();
+            _stringPropPool.Clear();
+            Interlocked.Exchange(ref _internedMapsCount, 0);
+            Interlocked.Exchange(ref _internedEntriesCount, 0);
+        }
+
+        /// <summary>
+        /// Walks an xTile.Map loaded by SMAPI / Content Patcher and interns duplicate property keys,
+        /// string PropertyValues, and booleans without forcing lazy allocation of empty PropertyCollections.
+        /// </summary>
+        public static void InternMapInPlace(Map? map)
+        {
+            if (map == null || !TouchOverlaySettings.Instance.EnableMapStringInterning)
+                return;
+
+            try
+            {
+                var keyBuf = new List<string>(8);
+                int internedLocal = 0;
+
+                void InternComponentProperties(Component? comp)
+                {
+                    if (comp == null)
+                        return;
+
+                    IPropertyCollection? props = _componentPropField != null
+                        ? _componentPropField.GetValue(comp) as IPropertyCollection
+                        : comp.Properties;
+                    if (props == null || props.Count == 0)
+                        return;
+
+                    keyBuf.Clear();
+                    foreach (var kvp in props)
+                        keyBuf.Add(kvp.Key);
+
+                    for (int k = 0; k < keyBuf.Count; k++)
+                    {
+                        string rawKey = keyBuf[k];
+                        PropertyValue pv = props[rawKey];
+                        string internedKey = InternString(rawKey);
+                        PropertyValue internedVal = pv.Type == typeof(bool)
+                            ? ((bool)pv ? BoolTrueProp : BoolFalseProp)
+                            : (pv.Type == typeof(string) ? InternStringProperty(pv.ToString() ?? string.Empty) : pv);
+
+                        if (!ReferenceEquals(internedKey, rawKey))
+                        {
+                            props.Remove(rawKey);
+                            props[internedKey] = internedVal;
+                            internedLocal++;
+                        }
+                        else if (!ReferenceEquals(internedVal, pv))
+                        {
+                            props[internedKey] = internedVal;
+                            internedLocal++;
+                        }
+                    }
+                }
+
+                InternComponentProperties(map);
+
+                var sheets = map.TileSheets;
+                for (int s = 0; s < sheets.Count; s++)
+                    InternComponentProperties(sheets[s]);
+
+                var layers = map.Layers;
+                for (int l = 0; l < layers.Count; l++)
+                {
+                    var layer = layers[l];
+                    if (layer == null)
+                        continue;
+                    InternComponentProperties(layer);
+
+                    int w = layer.LayerSize.Width;
+                    int h = layer.LayerSize.Height;
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            var tile = layer.Tiles[x, y];
+                            if (tile == null)
+                                continue;
+
+                            InternComponentProperties(tile);
+                            if (tile is AnimatedTile at && at.TileFrames != null)
+                            {
+                                var frames = at.TileFrames;
+                                for (int f = 0; f < frames.Length; f++)
+                                    InternComponentProperties(frames[f]);
+                            }
+                        }
+                    }
+                }
+
+                int mapsCount = Interlocked.Increment(ref _internedMapsCount);
+                long totalEntries = Interlocked.Add(ref _internedEntriesCount, internedLocal);
+                if (mapsCount == 1 || mapsCount % 50 == 0)
+                {
+                    _monitor?.Log(
+                        $"[MapIntern] Interned {mapsCount} map(s) ({totalEntries} property entries; stringPool={_stringPool.Count}, propPool={_stringPropPool.Count}).",
+                        LogLevel.Info);
+                }
+            }
+            catch (Exception ex)
+            {
+                _monitor?.Log($"[MapIntern] Note interning map '{map.Id}': {ex.Message}", LogLevel.Trace);
+            }
+        }
 
         public static void Initialize(IMonitor monitor)
         {
@@ -360,12 +509,14 @@ namespace SDViOSTouchControls
             if (magic != MapMagic || version != MapVersion)
                 return false;
 
-            string mapId = br.ReadString();
+            string mapId = InternString(br.ReadString());
             var result = new Map(mapId)
             {
-                Description = br.ReadString()
+                Description = InternString(br.ReadString())
             };
-            ReadPropertyCollection(br, result.Properties);
+            int mapPropCount = br.ReadInt32();
+            if (mapPropCount > 0)
+                ReadPropertyCollection(br, result.Properties, mapPropCount);
 
             // TileSheets
             int tsCount = br.ReadInt32();
@@ -375,9 +526,9 @@ namespace SDViOSTouchControls
             var sheets = new TileSheet[tsCount];
             for (int i = 0; i < tsCount; i++)
             {
-                string tsId = br.ReadString();
-                string tsDesc = br.ReadString();
-                string imgSrc = br.ReadString();
+                string tsId = InternString(br.ReadString());
+                string tsDesc = InternString(br.ReadString());
+                string imgSrc = InternString(br.ReadString());
                 var sheetSize = new Size(br.ReadInt32(), br.ReadInt32());
                 var tileSize = new Size(br.ReadInt32(), br.ReadInt32());
                 var margin = new Size(br.ReadInt32(), br.ReadInt32());
@@ -389,7 +540,9 @@ namespace SDViOSTouchControls
                     Margin = margin,
                     Spacing = spacing
                 };
-                ReadPropertyCollection(br, ts.Properties);
+                int tsPropCount = br.ReadInt32();
+                if (tsPropCount > 0)
+                    ReadPropertyCollection(br, ts.Properties, tsPropCount);
                 result.AddTileSheet(ts);
                 sheets[i] = ts;
             }
@@ -401,8 +554,8 @@ namespace SDViOSTouchControls
 
             for (int l = 0; l < layerCount; l++)
             {
-                string layerId = br.ReadString();
-                string layerDesc = br.ReadString();
+                string layerId = InternString(br.ReadString());
+                string layerDesc = InternString(br.ReadString());
                 bool visible = br.ReadBoolean();
                 var layerSize = new Size(br.ReadInt32(), br.ReadInt32());
                 var tileSize = new Size(br.ReadInt32(), br.ReadInt32());
@@ -412,7 +565,9 @@ namespace SDViOSTouchControls
                     Description = layerDesc,
                     Visible = visible
                 };
-                ReadPropertyCollection(br, layer.Properties);
+                int layerPropCount = br.ReadInt32();
+                if (layerPropCount > 0)
+                    ReadPropertyCollection(br, layer.Properties, layerPropCount);
 
                 int tileCount = br.ReadInt32();
                 for (int i = 0; i < tileCount; i++)
@@ -427,7 +582,9 @@ namespace SDViOSTouchControls
                         var blend = (BlendMode)br.ReadByte();
                         int tileIdx = br.ReadInt32();
                         var st = new StaticTile(layer, sheets[sheetIdx], blend, tileIdx);
-                        ReadPropertyCollection(br, st.Properties);
+                        int stPropCount = br.ReadInt32();
+                        if (stPropCount > 0)
+                            ReadPropertyCollection(br, st.Properties, stPropCount);
                         layer.Tiles[tx, ty] = st;
                     }
                     else if (kind == 2)
@@ -441,11 +598,15 @@ namespace SDViOSTouchControls
                             var blend = (BlendMode)br.ReadByte();
                             int tileIdx = br.ReadInt32();
                             var frame = new StaticTile(layer, sheets[sheetIdx], blend, tileIdx);
-                            ReadPropertyCollection(br, frame.Properties);
+                            int framePropCount = br.ReadInt32();
+                            if (framePropCount > 0)
+                                ReadPropertyCollection(br, frame.Properties, framePropCount);
                             frames[f] = frame;
                         }
                         var at = new AnimatedTile(layer, frames, interval);
-                        ReadPropertyCollection(br, at.Properties);
+                        int atPropCount = br.ReadInt32();
+                        if (atPropCount > 0)
+                            ReadPropertyCollection(br, at.Properties, atPropCount);
                         layer.Tiles[tx, ty] = at;
                     }
                     else
@@ -491,19 +652,18 @@ namespace SDViOSTouchControls
             }
         }
 
-        private static void ReadPropertyCollection(BinaryReader br, IPropertyCollection props)
+        private static void ReadPropertyCollection(BinaryReader br, IPropertyCollection props, int count)
         {
-            int count = br.ReadInt32();
             for (int i = 0; i < count; i++)
             {
-                string key = br.ReadString();
+                string key = InternString(br.ReadString());
                 byte tag = br.ReadByte();
                 PropertyValue pv = tag switch
                 {
-                    0 => new PropertyValue(br.ReadBoolean()),
+                    0 => br.ReadBoolean() ? BoolTrueProp : BoolFalseProp,
                     1 => new PropertyValue(br.ReadInt32()),
                     2 => new PropertyValue(br.ReadSingle()),
-                    _ => new PropertyValue(br.ReadString())
+                    _ => InternStringProperty(br.ReadString())
                 };
                 props[key] = pv;
             }

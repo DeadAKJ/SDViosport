@@ -30,10 +30,16 @@ namespace SDViOSTouchControls
         private static long _lastPostGcManaged = 0;
         private static DateTime _lastBackup = DateTime.MinValue;
         private static DateTime _lastGc = DateTime.MinValue;
+        private static DateTime _postLoadBurstUntil = DateTime.MinValue;
         private static readonly object _gcLock = new object();
 
         public static long MinSeenMB => _minSeen == long.MaxValue ? -1 : _minSeen / MB;
         public static long LastPostGcManaged => Interlocked.Read(ref _lastPostGcManaged);
+
+        public static void NotifyPostLoadBurst(int seconds = 12)
+        {
+            _postLoadBurstUntil = DateTime.UtcNow.AddSeconds(seconds);
+        }
 
         public static void Start(IMonitor monitor)
         {
@@ -122,7 +128,7 @@ namespace SDViOSTouchControls
                     {
                         gameMode = Game1.gameMode;
                         worldReady = Context.IsWorldReady;
-                        loading = gameMode == 6 || !worldReady || ModEntry.IsSavingOrNewDay;
+                        loading = gameMode == 6 || !worldReady || ModEntry.IsSavingOrNewDay || DateTime.UtcNow < _postLoadBurstUntil;
                     }
                     catch { }
 

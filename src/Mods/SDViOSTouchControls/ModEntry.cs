@@ -101,6 +101,7 @@ namespace SDViOSTouchControls
             helper.Events.Display.MenuChanged += OnMenuChanged;
             helper.Events.Display.RenderedStep += OnRenderedStep;
             helper.Events.Display.Rendered += OnRendered;
+            helper.Events.Content.AssetRequested += OnAssetRequested;
             helper.Events.Content.AssetReady += OnAssetReady;
             helper.Events.GameLoop.DayEnding += OnDayEnding;
             helper.Events.GameLoop.Saving += OnSaving;
@@ -110,6 +111,7 @@ namespace SDViOSTouchControls
             helper.Events.GameLoop.ReturnedToTitle += OnReturnedToTitle;
             helper.Events.Content.AssetsInvalidated += OnAssetsInvalidated;
             helper.Events.Input.ButtonPressed += OnButtonPressed;
+            helper.Events.Player.Warped += OnPlayerWarped;
 
             // 7. Initialize QuickSave (midday save state manager)
             QuickSaveManager.Initialize(helper, Monitor);
@@ -118,8 +120,9 @@ namespace SDViOSTouchControls
             helper.ConsoleCommands.Add("quick_save", "Quick save the game mid-day from anywhere.", (cmd, args) => QuickSaveManager.Instance?.QuickSave());
             helper.ConsoleCommands.Add("quick_load", "Quick load the midday save state for this farm.", (cmd, args) => QuickSaveManager.Instance?.QuickLoad());
 
-            // 7.5 Deferred Map Loader (optimization #5: defer non-essential maps during save load)
+            // 7.5 Deferred Map Loader & Virtual Map Pager
             DeferredMapLoader.Initialize(Monitor);
+            VirtualMapPager.Initialize(Monitor);
             DeferredMapLoader.Enabled = TouchOverlaySettings.Instance.EnableDeferredMapLoading;
             helper.ConsoleCommands.Add("toggle_deferred_maps", "Toggle deferred map loading optimization on/off.", (cmd, args) =>
             {
@@ -790,6 +793,24 @@ namespace SDViOSTouchControls
                 {
                     Monitor.Log($"[SDViOSTouchControls] Note hooking FarmTypeManager: {ex.Message}", LogLevel.Trace);
                 }
+
+                // Guard per-cue .ogg SoundEffect.FromStream failures so one bad cue cannot abort Data/AudioChanges
+                try
+                {
+                    var audioMgrType = typeof(Game1).Assembly.GetType("StardewValley.Audio.AudioCueModificationManager");
+                    var mApplyCue = audioMgrType?.GetMethod("ApplyCueModification", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
+                    if (mApplyCue != null)
+                    {
+                        harmony.Patch(
+                            mApplyCue,
+                            finalizer: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(FinalizerApplyAudioModification), BindingFlags.Static | BindingFlags.NonPublic)));
+                        Monitor.Log("[SDViOSTouchControls] Harmony patched AudioCueModificationManager.ApplyCueModification -> per-cue .ogg error guard.", LogLevel.Info);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Monitor.Log($"[SDViOSTouchControls] Note patching AudioCueModificationManager: {ex.Message}", LogLevel.Trace);
+                }
             }
             catch (Exception ex)
             {
@@ -1125,6 +1146,7 @@ namespace SDViOSTouchControls
 
         private static bool _forceMapLoad = false;
         private static int _loadedMapsCount = 0;
+        private static int _mapAssetReadyCount = 0;
         private static int _loadedNpcCount = 0;
 
         private static bool IsEssentialLocation(GameLocation? loc)
@@ -1207,10 +1229,179 @@ namespace SDViOSTouchControls
             }
         }
 
+        private static FieldInfo? _cmListField;
+        private static FieldInfo? _cmLoadedAssetsField;
+        private static readonly string _mapEvictionKillSwitchPath = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            "disable_map_eviction.txt");
+
+        private static Exception? FinalizerApplyAudioModification(Exception? __exception, string key)
+        {
+            if (__exception is ArgumentException or NullReferenceException or InvalidOperationException)
+            {
+                ModMonitor?.Log($"[AudioGuard] Skipped unsupported audio cue '{key}' ({__exception.GetType().Name}: {__exception.Message}). Remaining Data/AudioChanges will continue.", LogLevel.Warn);
+                return null;
+            }
+            return __exception;
+        }
+
+        /// <summary>
+        /// Evicts duplicate raw xTile.Map entries from ModContentManager caches and verified-orphaned
+        /// map copies from GameContentManager / xTileContent, while keeping every active GameLocation.map
+        /// key intact so SMAPI ContentCoordinator.InvalidateCache continues to track live maps.
+        /// </summary>
+        public static void EvictDuplicateCachedMaps(string reason, string? skipAssetKey = null)
+        {
+            try
+            {
+                if (!TouchOverlaySettings.Instance.EnableMapCacheEviction || System.IO.File.Exists(_mapEvictionKillSwitchPath))
+                    return;
+
+                string? normalizedSkip = string.IsNullOrEmpty(skipAssetKey)
+                    ? null
+                    : skipAssetKey.Replace('\\', '/');
+
+                var liveMaps = new HashSet<xTile.Map>(ReferenceEqualityComparer.Instance);
+                try
+                {
+                    var locs = Game1.locations;
+                    if (locs != null)
+                    {
+                        for (int i = 0; i < locs.Count; i++)
+                        {
+                            var m = locs[i]?.map;
+                            if (m != null)
+                                liveMaps.Add(m);
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    var curLoadingMap = DeferredMapLoader.CurrentLoadingLocation?.map;
+                    if (curLoadingMap != null)
+                        liveMaps.Add(curLoadingMap);
+                    var curLocMap = Game1.currentLocation?.map;
+                    if (curLocMap != null)
+                        liveMaps.Add(curLocMap);
+                }
+                catch { }
+
+                _cmListField ??= typeof(Microsoft.Xna.Framework.Content.ContentManager)
+                    .GetField("ContentManagers", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                _cmLoadedAssetsField ??= typeof(Microsoft.Xna.Framework.Content.ContentManager)
+                    .GetField("loadedAssets", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (_cmLoadedAssetsField == null)
+                    return;
+
+                var managers = new List<Microsoft.Xna.Framework.Content.ContentManager>();
+                var seenManagers = new HashSet<Microsoft.Xna.Framework.Content.ContentManager>(ReferenceEqualityComparer.Instance);
+
+                void AddManager(Microsoft.Xna.Framework.Content.ContentManager? cm)
+                {
+                    if (cm != null && seenManagers.Add(cm))
+                        managers.Add(cm);
+                }
+
+                AddManager(Game1.content);
+                AddManager(Game1.game1?.Content);
+                AddManager(Game1.game1?.xTileContent);
+
+                try
+                {
+                    if (_cmListField?.GetValue(null) is System.Collections.IEnumerable rawList)
+                    {
+                        foreach (var item in rawList)
+                        {
+                            if (item is WeakReference wr && wr.Target is Microsoft.Xna.Framework.Content.ContentManager wrCm)
+                                AddManager(wrCm);
+                            else if (item is Microsoft.Xna.Framework.Content.ContentManager directCm)
+                                AddManager(directCm);
+                        }
+                    }
+                }
+                catch { }
+
+                int modMapsEvicted = 0;
+                int orphanedGameMapsEvicted = 0;
+                int liveRefsPreserved = 0;
+                var keysToRemove = new List<object>();
+
+                for (int i = 0; i < managers.Count; i++)
+                {
+                    var cm = managers[i];
+                    bool isModCm = cm.GetType().Name.IndexOf("ModContentManager", StringComparison.Ordinal) >= 0;
+
+                    try
+                    {
+                        if (_cmLoadedAssetsField.GetValue(cm) is not System.Collections.IDictionary dict)
+                            continue;
+
+                        lock (cm)
+                        {
+                            keysToRemove.Clear();
+                            foreach (System.Collections.DictionaryEntry entry in dict)
+                            {
+                                if (entry.Value is not xTile.Map cachedMap)
+                                    continue;
+
+                                if (isModCm)
+                                {
+                                    keysToRemove.Add(entry.Key);
+                                    modMapsEvicted++;
+                                }
+                                else if (normalizedSkip != null &&
+                                         entry.Key is string keyStr &&
+                                         string.Equals(keyStr.Replace('\\', '/'), normalizedSkip, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    liveRefsPreserved++;
+                                }
+                                else if (!liveMaps.Contains(cachedMap))
+                                {
+                                    keysToRemove.Add(entry.Key);
+                                    orphanedGameMapsEvicted++;
+                                }
+                                else
+                                {
+                                    liveRefsPreserved++;
+                                }
+                            }
+
+                            for (int k = 0; k < keysToRemove.Count; k++)
+                            {
+                                dict.Remove(keysToRemove[k]);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                int totalEvicted = modMapsEvicted + orphanedGameMapsEvicted;
+                ModMonitor?.Log(
+                    $"[MEM_EVICT] ({reason}) Evicted {modMapsEvicted} ModContentManager map(s), {orphanedGameMapsEvicted} orphaned GameContentManager map(s); preserved {liveRefsPreserved} live GameLocation ref(s).",
+                    totalEvicted > 0 ? LogLevel.Info : LogLevel.Trace);
+            }
+            catch (Exception ex)
+            {
+                ModMonitor?.Log($"[MEM_EVICT] Error during '{reason}': {ex.Message}", LogLevel.Trace);
+            }
+        }
+
         private static void PostfixLocationLoadMap(GameLocation __instance)
         {
             _loadedMapsCount++;
-            if (_loadedMapsCount % 8 == 0)
+            if (Game1.gameMode == 6)
+            {
+                long availBytes = MemoryWatchdog.Available();
+                long availMb = availBytes >= 0 ? availBytes / (1024L * 1024L) : -1;
+                if (_loadedMapsCount % 12 == 0 || (availMb >= 0 && availMb < 500))
+                {
+                    EvictDuplicateCachedMaps("LoadMap");
+                    MemoryWatchdog.ForceCollect("MapEvict", minIntervalMs: 2500, compactLoh: availMb >= 0 && availMb < 350);
+                }
+            }
+            else if (_loadedMapsCount % 8 == 0)
             {
                 try
                 {
@@ -1584,12 +1775,99 @@ namespace SDViOSTouchControls
             }
         }
 
+        private void OnAssetRequested(object? sender, AssetRequestedEventArgs e)
+        {
+            if (e.NameWithoutLocale.IsEquivalentTo("Data/AudioChanges"))
+            {
+                e.Edit(FilterUnsupportedOggAudioCues, AssetEditPriority.Late + 100);
+            }
+            else if (e.DataType == typeof(xTile.Map) && TouchOverlaySettings.Instance.EnableMapStringInterning)
+            {
+                e.Edit(asset => BinaryMapCache.InternMapInPlace(asset.AsMap().Data), AssetEditPriority.Late);
+            }
+        }
+
+        private static PropertyInfo? _audioCueFilePathsProp;
+
+        private void FilterUnsupportedOggAudioCues(IAssetData asset)
+        {
+            try
+            {
+                if (asset.Data is not System.Collections.IDictionary dict || dict.Count == 0)
+                    return;
+
+                var cuesToRemove = new List<object>();
+                int removedPaths = 0;
+
+                foreach (System.Collections.DictionaryEntry kvp in dict)
+                {
+                    object? cue = kvp.Value;
+                    if (cue == null)
+                        continue;
+
+                    _audioCueFilePathsProp ??= cue.GetType().GetProperty("FilePaths", BindingFlags.Public | BindingFlags.Instance);
+                    if (_audioCueFilePathsProp?.GetValue(cue) is not System.Collections.IList filePaths || filePaths.Count == 0)
+                        continue;
+
+                    int before = filePaths.Count;
+                    for (int i = filePaths.Count - 1; i >= 0; i--)
+                    {
+                        if (filePaths[i] is string fp && !string.IsNullOrEmpty(fp) &&
+                            fp.Trim().EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
+                        {
+                            filePaths.RemoveAt(i);
+                            removedPaths++;
+                        }
+                    }
+
+                    if (before > 0 && filePaths.Count == 0)
+                    {
+                        cuesToRemove.Add(kvp.Key);
+                    }
+                }
+
+                for (int i = 0; i < cuesToRemove.Count; i++)
+                {
+                    dict.Remove(cuesToRemove[i]);
+                }
+
+                if (removedPaths > 0 || cuesToRemove.Count > 0)
+                {
+                    Monitor.Log(
+                        $"[AudioGuard] Filtered {removedPaths} unsupported .ogg file(s) ({cuesToRemove.Count} cue(s) removed) from Data/AudioChanges on iOS.",
+                        LogLevel.Warn);
+                }
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"[AudioGuard] Note filtering Data/AudioChanges: {ex.Message}", LogLevel.Trace);
+            }
+        }
+
         private void OnAssetReady(object? sender, AssetReadyEventArgs e)
         {
             _assetEventCount++;
 
             if (Game1.gameMode == 6)
             {
+                if (e.Name.StartsWith("Maps/"))
+                {
+                    _mapAssetReadyCount++;
+                    try
+                    {
+                        long availBytes = MemoryWatchdog.Available();
+                        long availMb = availBytes >= 0 ? availBytes / (1024L * 1024L) : -1;
+                        if (_mapAssetReadyCount % 10 == 0 || (availMb >= 0 && availMb < 700))
+                        {
+                            VirtualMapPager.SweepAndHollowEligibleInteriors("SaveLoad");
+                            EvictDuplicateCachedMaps("SaveLoadAssetReady", skipAssetKey: e.Name.BaseName);
+                            MemoryWatchdog.ForceCollect("MapPage", minIntervalMs: 2000, compactLoh: availMb >= 0 && availMb < 450);
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+
                 if (_assetEventCount % 6 == 0)
                 {
                     try
@@ -1602,6 +1880,22 @@ namespace SDViOSTouchControls
                         else
                         {
                             GC.Collect(1, GCCollectionMode.Optimized);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            else if (Game1.gameMode == 3)
+            {
+                if (e.Name.StartsWith("LooseSprites/") || e.Name.StartsWith("TileSheets/") ||
+                    e.Name.StartsWith("Maps/") || _assetEventCount % 4 == 0)
+                {
+                    try
+                    {
+                        long availMb = MemoryWatchdog.Available() / (1024 * 1024);
+                        if (availMb >= 0 && availMb < 180)
+                        {
+                            MemoryWatchdog.ForceCollect("PostSaveAssetReady", minIntervalMs: 800, compactLoh: availMb < 130);
                         }
                     }
                     catch { }
@@ -2009,9 +2303,11 @@ namespace SDViOSTouchControls
         private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
         {
             _loadedMapsCount = 0;
+            _mapAssetReadyCount = 0;
             _loadedNpcCount = 0;
             try
             {
+                MemoryWatchdog.NotifyPostLoadBurst(12);
                 DeferredMapLoader.OnSaveLoaded();
 
                 if (Game1.options != null)
@@ -2025,8 +2321,13 @@ namespace SDViOSTouchControls
                 }
 
                 RepairStaticTextures();
+                VirtualMapPager.SweepAndHollowEligibleInteriors("SaveLoaded");
+                VirtualMapPager.EnsureHydrated(Game1.currentLocation, "SaveLoaded");
+                VirtualMapPager.EnsureHydrated(Game1.player?.currentLocation, "PlayerCurrent");
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
-                MemoryWatchdog.ForceCollect("SaveLoaded", minIntervalMs: 500);
+                PurgeTransientAssets();
+                EvictDuplicateCachedMaps("SaveLoaded");
+                MemoryWatchdog.ForceCollect("SaveLoaded", minIntervalMs: 250);
                 LogBackup.BackupLogs("SaveLoaded");
                 QuickSaveManager.Instance?.OnSaveLoaded();
                 RepairStaticTextures();
@@ -2037,13 +2338,27 @@ namespace SDViOSTouchControls
             catch { }
         }
 
-        private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
+        private void OnPlayerWarped(object? sender, WarpedEventArgs e)
         {
             try
             {
+                VirtualMapPager.EnsureHydrated(e.NewLocation, "PlayerWarped");
+            }
+            catch { }
+        }
+
+        private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
+        {
+            _loadedMapsCount = 0;
+            _mapAssetReadyCount = 0;
+            _loadedNpcCount = 0;
+            try
+            {
                 DeferredMapLoader.OnReturnedToTitle();
+                VirtualMapPager.Reset();
                 TouchVirtualPad.Instance?.ResetInputState();
                 PurgeNonCoreAssets();
+                BinaryMapCache.ClearInternPool();
                 MemoryWatchdog.ForceCollect("ReturnedToTitle", minIntervalMs: 50);
                 Monitor.Log("[SDViOSTouchControls] Returned to title: Input reset, non-core assets purged, and memory compacted.", LogLevel.Info);
             }
@@ -2070,6 +2385,8 @@ namespace SDViOSTouchControls
                 }
 
                 RepairStaticTextures();
+                VirtualMapPager.EnsureHydrated(Game1.currentLocation, "DayStarted");
+                VirtualMapPager.EnsureHydrated(Game1.player?.currentLocation, "DayStartedPlayer");
                 EnsureLocationMapAndTileSheetsLoaded(Game1.currentLocation);
                 MemoryWatchdog.ForceCollect("DayStarted", minIntervalMs: 1000);
                 LogBackup.BackupLogs("DayStarted");
@@ -2166,6 +2483,9 @@ namespace SDViOSTouchControls
                     }
                 }
                 _lastTickMenu = Game1.activeClickableMenu;
+
+                // Hydrate any hollowed interior targeted by a pending warp or occupied by NPCs before Game1.Update() runs
+                VirtualMapPager.HydratePendingWarpOrOccupiedInteriors(checkOccupied: e.IsOneSecond && Context.IsWorldReady && Game1.gameMode == 3);
 
                 // Process virtual pad touches, point & click, and trackpad BEFORE Game1.Update runs!
                 TouchVirtualPad.Instance.Update(Game1.currentGameTime);

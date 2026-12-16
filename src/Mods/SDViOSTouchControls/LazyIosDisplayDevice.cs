@@ -58,6 +58,15 @@ namespace SDViOSTouchControls
             // Intentionally deferred until DrawTile() renders a tile from this TileSheet.
         }
 
+        void IDisplayDevice.BeginScene(SpriteBatch b)
+        {
+            if (Game1.currentLocation != null && VirtualMapPager.IsHollowed(Game1.currentLocation))
+            {
+                VirtualMapPager.EnsureHydrated(Game1.currentLocation, "BeginScene");
+            }
+            base.BeginScene(b);
+        }
+
         void IDisplayDevice.DisposeTileSheet(TileSheet tileSheet)
         {
             if (tileSheet != null)
